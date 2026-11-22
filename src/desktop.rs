@@ -201,7 +201,7 @@ impl Controls {
         let action = if installed {
             Action::Remove
         } else {
-            Action::Install
+            Action::Install(None)
         };
         hooks::update(tool, &settings, &self.home, &self.binary, action)?;
         self.refresh_hooks();

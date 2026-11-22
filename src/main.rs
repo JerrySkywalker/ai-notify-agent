@@ -5,7 +5,7 @@ use std::{
 
 use ai_notify_agent::{
     Config, Home, Tool,
-    hooks::{self, Action},
+    hooks::{self, Action, Frontend},
     queue,
 };
 use anyhow::{Context, Result, bail};
@@ -49,6 +49,8 @@ enum Command {
         tool: Tool,
         #[arg(long, hide = true)]
         managed_ainotify_hook: bool,
+        #[arg(long, hide = true)]
+        frontend: Option<String>,
     },
 }
 
@@ -58,6 +60,10 @@ enum HookAction {
         tool: Tool,
         #[arg(long)]
         tool_home: Option<PathBuf>,
+        #[arg(long, requires = "frontend_label")]
+        frontend_id: Option<String>,
+        #[arg(long, requires = "frontend_id")]
+        frontend_label: Option<String>,
     },
     Remove {
         tool: Tool,
@@ -133,7 +139,18 @@ fn main() -> Result<()> {
         Command::Test { message } => println!("{}", queue::test_event(&home, message)?),
         Command::Hooks { action } => {
             let (tool, tool_home, action) = match action {
-                HookAction::Install { tool, tool_home } => (tool, tool_home, Action::Install),
+                HookAction::Install {
+                    tool,
+                    tool_home,
+                    frontend_id,
+                    frontend_label,
+                } => {
+                    let source = frontend_id
+                        .zip(frontend_label)
+                        .map(|(id, label)| Frontend::new(id, label))
+                        .transpose()?;
+                    (tool, tool_home, Action::Install(source))
+                }
                 HookAction::Remove { tool, tool_home } => (tool, tool_home, Action::Remove),
                 HookAction::Status { tool, tool_home } => (tool, tool_home, Action::Status),
             };
@@ -145,9 +162,12 @@ fn main() -> Result<()> {
                 if installed { "installed" } else { "absent" }
             );
         }
-        Command::Hook { tool, .. } => {
+        Command::Hook { tool, frontend, .. } => {
             // A notification must not block the coding tool when local capture fails.
-            if queue::capture(&home, tool, io::stdin().lock()).is_err() {
+            if Frontend::from_hook_arg(frontend.as_deref())
+                .and_then(|source| queue::capture(&home, tool, source, io::stdin().lock()))
+                .is_err()
+            {
                 queue::capture_error(&home);
             }
         }

@@ -4,7 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{Home, atomic_write};
@@ -49,8 +51,54 @@ impl Tool {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Frontend {
+    id: String,
+    label: String,
+}
+
+impl Frontend {
+    pub fn new(id: String, label: String) -> Result<Self> {
+        let label = label.trim().to_owned();
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
+            })
+            || label.is_empty()
+            || label.len() > 128
+            || label.chars().any(char::is_control)
+        {
+            bail!("use a lowercase frontend ID and a display label of at most 128 bytes");
+        }
+        Ok(Self { id, label })
+    }
+
+    fn argument(&self) -> Result<String> {
+        Ok(format!(
+            "--frontend={} ",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
+        ))
+    }
+
+    pub fn from_hook_arg(value: Option<&str>) -> Result<Option<Self>> {
+        if let Some(value) = value {
+            let source: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(value)?)?;
+            return Self::new(source.id, source.label).map(Some);
+        }
+        let Some(id) = env::var_os("AINOTIFY_FRONTEND_ID") else {
+            return Ok(None);
+        };
+        let id = id
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("frontend ID must be Unicode"))?;
+        let label = env::var("AINOTIFY_FRONTEND_LABEL").unwrap_or_else(|_| id.clone());
+        Self::new(id, label).map(Some)
+    }
+}
+
 pub enum Action {
-    Install,
+    Install(Option<Frontend>),
     Remove,
     Status,
 }
@@ -69,7 +117,7 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
     let root_object = updated
         .as_object_mut()
         .context("tool settings must be a JSON object")?;
-    if !matches!(action, Action::Install) && root_object.get("hooks").is_none() {
+    if !matches!(action, Action::Install(_)) && root_object.get("hooks").is_none() {
         return Ok(false);
     }
     let hooks = root_object
@@ -77,7 +125,7 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("tool hooks must be a JSON object")?;
-    if !matches!(action, Action::Install) && hooks.get("Stop").is_none() {
+    if !matches!(action, Action::Install(_)) && hooks.get("Stop").is_none() {
         return Ok(false);
     }
     let stops = hooks
@@ -110,8 +158,8 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
     if matches!(action, Action::Remove) && !found {
         return Ok(false);
     }
-    if matches!(action, Action::Install) {
-        let command = command(tool, home, binary)?;
+    if let Action::Install(frontend) = &action {
+        let command = command(tool, home, binary, frontend.as_ref())?;
         stops.push(json!({"hooks": [{"type": "command", "command": command}]}));
     }
     if found && matches!(action, Action::Remove) && stops.is_empty() {
@@ -122,13 +170,17 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
         bytes.push(b'\n');
         atomic_write(path, &bytes)?;
     }
-    Ok(matches!(action, Action::Install))
+    Ok(matches!(action, Action::Install(_)))
 }
 
 const OWNER: &str = "--managed-ainotify-hook";
 
 #[cfg(windows)]
-fn command(tool: Tool, home: &Home, binary: &Path) -> Result<String> {
+fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) -> Result<String> {
+    let source = frontend
+        .map(Frontend::argument)
+        .transpose()?
+        .unwrap_or_default();
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     fn quote(path: &Path) -> Result<String> {
@@ -142,7 +194,7 @@ fn command(tool: Tool, home: &Home, binary: &Path) -> Result<String> {
     let script = format!(
         "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
         $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-        [Console]::In.ReadToEnd() | & {} --home {} hook {} {}; exit $LASTEXITCODE",
+        [Console]::In.ReadToEnd() | & {} --home {} hook {} {source}{}; exit $LASTEXITCODE",
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
@@ -156,7 +208,11 @@ fn command(tool: Tool, home: &Home, binary: &Path) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn command(tool: Tool, home: &Home, binary: &Path) -> Result<String> {
+fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) -> Result<String> {
+    let source = frontend
+        .map(Frontend::argument)
+        .transpose()?
+        .unwrap_or_default();
     fn quote(path: &Path) -> Result<String> {
         let value = path.to_str().context("hook path must be Unicode")?;
         if value.contains(['\r', '\n']) {
@@ -165,7 +221,7 @@ fn command(tool: Tool, home: &Home, binary: &Path) -> Result<String> {
         Ok(format!("'{}'", value.replace('\'', "'\\''")))
     }
     Ok(format!(
-        "{} --home {} hook {} {}",
+        "{} --home {} hook {} {source}{}",
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
@@ -209,7 +265,16 @@ mod tests {
         });
         fs::write(&path, original.to_string()).unwrap();
         for _ in 0..2 {
-            assert!(update(Tool::ClaudeCode, &path, &home, &binary, Action::Install).unwrap());
+            assert!(
+                update(
+                    Tool::ClaudeCode,
+                    &path,
+                    &home,
+                    &binary,
+                    Action::Install(None)
+                )
+                .unwrap()
+            );
         }
         assert!(update(Tool::ClaudeCode, &path, &home, &binary, Action::Status).unwrap());
         let changed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

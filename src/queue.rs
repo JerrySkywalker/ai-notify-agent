@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::{
     Config, Home, Tool,
     config::{is_loopback, private_dir, read_json, write_json},
+    hooks::Frontend,
 };
 
 pub const HOOK_LIMIT: u64 = 4 * 1024 * 1024;
@@ -32,6 +33,8 @@ struct Event {
     schema_version: u32,
     id: Uuid,
     tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontend: Option<Frontend>,
     kind: String,
     device_name: String,
     occurred_at_ms: i64,
@@ -48,7 +51,12 @@ struct Pending {
     event: Event,
 }
 
-pub fn capture(home: &Home, tool: Tool, input: impl Read) -> Result<Option<Uuid>> {
+pub fn capture(
+    home: &Home,
+    tool: Tool,
+    frontend: Option<Frontend>,
+    input: impl Read,
+) -> Result<Option<Uuid>> {
     let Some(config) = Config::load(home)? else {
         return Ok(None);
     };
@@ -70,6 +78,7 @@ pub fn capture(home: &Home, tool: Tool, input: impl Read) -> Result<Option<Uuid>
         schema_version: 1,
         id: Uuid::new_v4(),
         tool: tool.key().into(),
+        frontend,
         kind: "turn.completed".into(),
         device_name: config.device_name,
         occurred_at_ms: now(),
@@ -96,6 +105,7 @@ pub fn test_event(home: &Home, message: String) -> Result<Uuid> {
             schema_version: 1,
             id: Uuid::new_v4(),
             tool: "manual".into(),
+            frontend: None,
             kind: "test".into(),
             device_name: config.device_name,
             occurred_at_ms: now(),
@@ -326,7 +336,7 @@ mod tests {
             "last_assistant_message": message,
             "prompt": "ignored",
         });
-        capture(&home, Tool::Codex, payload.to_string().as_bytes())
+        capture(&home, Tool::Codex, None, payload.to_string().as_bytes())
             .unwrap()
             .unwrap();
         let queued = files(&home.queue_path()).unwrap();
@@ -336,7 +346,7 @@ mod tests {
         assert!(!fs::read_to_string(&queued[0]).unwrap().contains("prompt"));
         let subagent = br#"{"hook_event_name":"SubagentStop"}"#;
         assert!(
-            capture(&home, Tool::ClaudeCode, &subagent[..])
+            capture(&home, Tool::ClaudeCode, None, &subagent[..])
                 .unwrap()
                 .is_none()
         );

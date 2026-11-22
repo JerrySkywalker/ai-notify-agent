@@ -27,3 +27,11 @@ Each installation has a user-local settings and spool directory, configurable wi
 Run `scripts/local-ci.ps1` for the Windows build, lint and unit tests. The family runner checks the actual installed Hook command wrappers and the desktop tray/settings interaction.
 
 Hook registration and event mapping draw on Peon Ping. The tray uses the same native Rust approach as RunnerMesh.
+
+## Label AI frontends
+
+Set a stable frontend ID and a display label if you want to separate desktop, CLI or IDE events from the same AI tool on the phone.
+
+    ai-notify-agent hooks install codex --tool-home path/to/config --frontend-id codex-desktop --frontend-label "Codex Desktop"
+
+If several frontends share the same Hook config, install without a fixed frontend and set AINOTIFY_FRONTEND_ID and AINOTIFY_FRONTEND_LABEL separately in each frontend's launch environment. The Hook must inherit those variables. A label bound at install time takes precedence over the launch environment. Use the same ID for that frontend across devices, even when renaming its label. Hooks without a label continue to collect events under the tool's unspecified frontend.
