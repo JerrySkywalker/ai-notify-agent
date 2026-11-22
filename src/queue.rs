@@ -1,0 +1,344 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Read,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    Config, Home, Tool,
+    config::{is_loopback, private_dir, read_json, write_json},
+};
+
+pub const HOOK_LIMIT: u64 = 4 * 1024 * 1024;
+const BODY_LIMIT: usize = 128 * 1024;
+
+#[derive(Deserialize)]
+struct Hook {
+    hook_event_name: String,
+    cwd: Option<String>,
+    session_id: Option<String>,
+    turn_id: Option<String>,
+    last_assistant_message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Event {
+    schema_version: u32,
+    id: Uuid,
+    tool: String,
+    kind: String,
+    device_name: String,
+    occurred_at_ms: i64,
+    project: Option<String>,
+    session_id: Option<String>,
+    turn_id: Option<String>,
+    message: Option<String>,
+    message_truncated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    relay: String,
+    event: Event,
+}
+
+pub fn capture(home: &Home, tool: Tool, input: impl Read) -> Result<Option<Uuid>> {
+    let Some(config) = Config::load(home)? else {
+        return Ok(None);
+    };
+    let mut json = Vec::new();
+    input.take(HOOK_LIMIT + 1).read_to_end(&mut json)?;
+    if json.len() as u64 > HOOK_LIMIT {
+        bail!("hook payload exceeded local input limit");
+    }
+    let json = json.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&json);
+    let hook: Hook = serde_json::from_slice(json).context("invalid Stop hook payload")?;
+    if hook.hook_event_name != "Stop" {
+        return Ok(None);
+    }
+    let body = hook
+        .last_assistant_message
+        .filter(|text| config.include_message && !text.trim().is_empty());
+    let truncated = body.as_ref().is_some_and(|body| body.len() > BODY_LIMIT);
+    let event = Event {
+        schema_version: 1,
+        id: Uuid::new_v4(),
+        tool: tool.key().into(),
+        kind: "turn.completed".into(),
+        device_name: config.device_name,
+        occurred_at_ms: now(),
+        project: hook
+            .cwd
+            .as_deref()
+            .and_then(project_name)
+            .map(|part| limit(part.into(), 512)),
+        session_id: hook.session_id.map(|value| limit(value, 512)),
+        turn_id: hook.turn_id.map(|value| limit(value, 512)),
+        message: body.map(|text| limit(text, BODY_LIMIT)),
+        message_truncated: truncated,
+    };
+    Ok(Some(enqueue(home, config.relay, event)?))
+}
+
+pub fn test_event(home: &Home, message: String) -> Result<Uuid> {
+    let config = Config::load(home)?.context("configure the relay first")?;
+    let truncated = message.len() > BODY_LIMIT;
+    enqueue(
+        home,
+        config.relay,
+        Event {
+            schema_version: 1,
+            id: Uuid::new_v4(),
+            tool: "manual".into(),
+            kind: "test".into(),
+            device_name: config.device_name,
+            occurred_at_ms: now(),
+            project: None,
+            session_id: None,
+            turn_id: None,
+            message: Some(limit(message, BODY_LIMIT)),
+            message_truncated: truncated,
+        },
+    )
+}
+
+fn enqueue(home: &Home, relay: String, event: Event) -> Result<Uuid> {
+    private_dir(&home.queue_path())?;
+    let filename = format!("{:016}-{}.json", event.occurred_at_ms, event.id);
+    let id = event.id;
+    write_json(&home.queue_path().join(filename), &Pending { relay, event })?;
+    Ok(id)
+}
+
+fn project_name(path: &str) -> Option<&str> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+}
+
+fn limit(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let boundary = (max.saturating_sub(3)..=max)
+            .rev()
+            .find(|index| text.is_char_boundary(*index))
+            .unwrap_or(0);
+        text.truncate(boundary);
+    }
+    text
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct Status {
+    pub pending: usize,
+    pub rejected: usize,
+    pub last_sent_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+pub fn status(home: &Home) -> Result<Status> {
+    let mut status: Status = read_json(&home.status_path())?.unwrap_or_default();
+    status.pending = files(&home.queue_path())?.len();
+    status.rejected = files(&home.0.join("rejected"))?.len();
+    Ok(status)
+}
+
+pub fn capture_error(home: &Home) {
+    let _ = private_dir(&home.0);
+    let _ = fs::write(
+        home.0.join("hook-error.txt"),
+        "Could not queue the Stop event. Run doctor to check the local settings and queue.\n",
+    );
+}
+
+fn files(path: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(err) => return Err(err.into()),
+    };
+    let mut files = vec![];
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext| ext == "json")
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+pub struct Worker {
+    home: Home,
+    _lease: File,
+}
+
+impl Worker {
+    pub fn acquire(home: Home) -> Result<Self> {
+        private_dir(&home.0)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(home.0.join("sender.lock"))?;
+        lock.try_lock()
+            .context("a sender is already running for this data directory")?;
+        Ok(Self { home, _lease: lock })
+    }
+
+    pub fn once(&self) -> Result<usize> {
+        let mut status = status(&self.home)?;
+        let Some(config) = Config::load(&self.home)? else {
+            return Ok(0);
+        };
+        let token = config.token()?;
+        let http = client(&config.relay);
+        let mut sent = 0;
+        let mut failure = None;
+        for path in files(&self.home.queue_path())? {
+            let Some(pending) = read_json::<Pending>(&path).unwrap_or(None) else {
+                self.reject(&path)?;
+                failure = Some("invalid local event moved to rejected".to_owned());
+                continue;
+            };
+            if pending.relay != config.relay {
+                failure = Some("events for a previous relay remain queued".to_owned());
+                continue;
+            }
+            if sent >= 32 {
+                break;
+            }
+            let request = http
+                .post(format!("{}/v1/events", config.relay))
+                .header("Authorization", format!("Bearer {token}"))
+                .send_json(&pending.event);
+            match request {
+                Ok(response) if matches!(response.status().as_u16(), 200 | 201) => {
+                    fs::remove_file(path)?;
+                    sent += 1;
+                    status.last_sent_ms = Some(now());
+                }
+                Err(ureq::Error::StatusCode(code @ (400 | 409 | 413 | 415 | 422))) => {
+                    self.reject(&path)?;
+                    failure = Some(format!("relay rejected an event (HTTP {code})"));
+                }
+                Err(ureq::Error::StatusCode(code)) => {
+                    failure = Some(format!("relay returned HTTP {code}; events remain queued"));
+                    break;
+                }
+                _ => {
+                    failure = Some("relay not reachable; events remain queued".to_owned());
+                    break;
+                }
+            }
+        }
+        if sent > 0 || failure.is_some() {
+            status.last_error = failure;
+            write_json(&self.home.status_path(), &status)?;
+        }
+        Ok(sent)
+    }
+
+    pub fn run(self) -> ! {
+        loop {
+            if let Err(error) = self.once() {
+                eprintln!("AINotify sender: {error}");
+            }
+            thread::sleep(Duration::from_secs(3));
+        }
+    }
+
+    fn reject(&self, path: &Path) -> Result<()> {
+        let folder = self.home.0.join("rejected");
+        private_dir(&folder)?;
+        fs::rename(
+            path,
+            folder.join(path.file_name().context("missing queue filename")?),
+        )?;
+        Ok(())
+    }
+}
+
+pub fn check_connection(config: &Config) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        device_id: String,
+    }
+    let mut result = client(&config.relay)
+        .get(format!("{}/v1/writer/status", config.relay))
+        .header("Authorization", format!("Bearer {}", config.token()?))
+        .call()
+        .context("cannot connect to the relay with this writer token")?;
+    if result.status().as_u16() != 200 {
+        bail!("unexpected relay response");
+    }
+    Ok(result.body_mut().read_json::<Identity>()?.device_id)
+}
+
+fn client(relay: &str) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .max_redirects(0);
+    if url::Url::parse(relay).is_ok_and(|url| is_loopback(&url)) {
+        builder = builder.proxy(None);
+    }
+    builder.build().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_capture_preserves_the_reply_and_excludes_subagents() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().into());
+        Config::new(
+            "PC",
+            "http://127.0.0.1:8787",
+            "sample-local-writer-token-value",
+            true,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        let message = "UTF-8 最后消息\n".repeat(36);
+        let payload = serde_json::json!({
+            "hook_event_name": "Stop",
+            "cwd": "C:\\Dev\\项目",
+            "session_id": "session-1",
+            "turn_id": "turn-2",
+            "last_assistant_message": message,
+            "prompt": "ignored",
+        });
+        capture(&home, Tool::Codex, payload.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let queued = files(&home.queue_path()).unwrap();
+        let stored = read_json::<Pending>(&queued[0]).unwrap().unwrap().event;
+        assert_eq!(stored.project.as_deref(), Some("项目"));
+        assert_eq!(stored.message.as_deref(), Some(message.as_str()));
+        assert!(!fs::read_to_string(&queued[0]).unwrap().contains("prompt"));
+        let subagent = br#"{"hook_event_name":"SubagentStop"}"#;
+        assert!(
+            capture(&home, Tool::ClaudeCode, &subagent[..])
+                .unwrap()
+                .is_none()
+        );
+    }
+}

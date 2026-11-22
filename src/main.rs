@@ -1,0 +1,156 @@
+use std::{
+    io::{self, Read},
+    path::PathBuf,
+};
+
+use ai_notify_agent::{
+    Config, Home, Tool,
+    hooks::{self, Action},
+    queue,
+};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about = "AINotify completion event collector")]
+struct Cli {
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Configure {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        include_message: bool,
+    },
+    Doctor,
+    Run {
+        #[arg(long)]
+        once: bool,
+    },
+    Test {
+        #[arg(long, default_value = "AINotify test message")]
+        message: String,
+    },
+    Hooks {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        tool: Tool,
+        #[arg(long, hide = true)]
+        managed_ainotify_hook: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    Install {
+        tool: Tool,
+        #[arg(long)]
+        tool_home: Option<PathBuf>,
+    },
+    Remove {
+        tool: Tool,
+        #[arg(long)]
+        tool_home: Option<PathBuf>,
+    },
+    Status {
+        tool: Tool,
+        #[arg(long)]
+        tool_home: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    let args = Cli::parse();
+    let home = match args.home {
+        Some(path) => Home(std::path::absolute(path)?),
+        None => Home::discover()?,
+    };
+    match args.command {
+        Command::Configure {
+            name,
+            relay,
+            include_message,
+        } => {
+            let mut token = String::new();
+            io::stdin().take(1025).read_to_string(&mut token)?;
+            Config::new(&name, &relay, token.trim(), include_message)?.save(&home)?;
+            println!("Settings saved");
+        }
+        Command::Doctor => {
+            let state = queue::status(&home)?;
+            println!("{} queued, {} rejected", state.pending, state.rejected);
+            if let Some(error) = state.last_error {
+                println!("Last sender error: {error}");
+            }
+            if home.0.join("hook-error.txt").is_file() {
+                println!("A Stop hook reported a local queue error");
+            }
+            for tool in Tool::ALL {
+                let installed = hooks::update(
+                    tool,
+                    &tool.settings(None)?,
+                    &home,
+                    &std::env::current_exe()?,
+                    Action::Status,
+                )?;
+                println!(
+                    "{} Hook: {}",
+                    tool.label(),
+                    if installed { "installed" } else { "available" }
+                );
+            }
+            let config = Config::load(&home)?.context("AINotify is not configured")?;
+            println!("Relay writer: {}", queue::check_connection(&config)?);
+        }
+        Command::Run { once } => {
+            let worker = queue::Worker::acquire(home.clone())?;
+            if once {
+                let sent = worker.once()?;
+                let state = queue::status(&home)?;
+                println!("Sent {sent}, pending {}", state.pending);
+                if state.pending > 0 {
+                    bail!(
+                        "{}",
+                        state.last_error.unwrap_or_else(|| "pending events".into())
+                    );
+                }
+            } else {
+                worker.run();
+            }
+        }
+        Command::Test { message } => println!("{}", queue::test_event(&home, message)?),
+        Command::Hooks { action } => {
+            let (tool, tool_home, action) = match action {
+                HookAction::Install { tool, tool_home } => (tool, tool_home, Action::Install),
+                HookAction::Remove { tool, tool_home } => (tool, tool_home, Action::Remove),
+                HookAction::Status { tool, tool_home } => (tool, tool_home, Action::Status),
+            };
+            let path = tool.settings(tool_home.as_deref())?;
+            let installed = hooks::update(tool, &path, &home, &std::env::current_exe()?, action)?;
+            println!(
+                "{} Hook: {}",
+                tool.label(),
+                if installed { "installed" } else { "absent" }
+            );
+        }
+        Command::Hook { tool, .. } => {
+            // A notification must not block the coding tool when local capture fails.
+            if queue::capture(&home, tool, io::stdin().lock()).is_err() {
+                queue::capture_error(&home);
+            }
+        }
+    }
+    Ok(())
+}
