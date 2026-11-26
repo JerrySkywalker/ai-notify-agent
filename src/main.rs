@@ -51,6 +51,8 @@ enum Command {
         managed_ainotify_hook: bool,
         #[arg(long, hide = true)]
         frontend: Option<String>,
+        #[arg(long, hide = true)]
+        event: Option<String>,
     },
 }
 
@@ -162,15 +164,26 @@ fn main() -> Result<()> {
                 if installed { "installed" } else { "absent" }
             );
         }
-        Command::Hook { tool, frontend, .. } => {
+        Command::Hook {
+            tool,
+            frontend,
+            event,
+            ..
+        } => {
             // A notification must not block the coding tool when local capture fails.
-            if Frontend::from_hook_arg(frontend.as_deref())
-                .and_then(|source| queue::capture(&home, tool, source, io::stdin().lock()))
-                .is_err()
-            {
+            let result = Frontend::from_hook_arg(frontend.as_deref()).and_then(|source| {
+                let input = io::stdin().lock();
+                if matches!(tool, Tool::CursorIde) {
+                    let event = event.as_deref().context("Cursor hook requires --event")?;
+                    ai_notify_agent::cursor::capture(&home, source, event, input)
+                } else {
+                    queue::capture(&home, tool, source, input).map(|_| ())
+                }
+            });
+            if result.is_err() {
                 queue::capture_error(&home);
             }
-            if matches!(tool, Tool::Codex) {
+            if matches!(tool, Tool::Codex | Tool::CursorIde) {
                 println!("{{}}");
             }
         }

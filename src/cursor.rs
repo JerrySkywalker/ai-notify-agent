@@ -1,0 +1,604 @@
+//! Cursor IDE Hook adapter.
+//!
+//! Uses `afterAgentResponse` to cache the latest assistant text, then confirms
+//! completion on a successful `stop` event. Intermediate Tab completions and
+//! failed/aborted stops are ignored.
+
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    Config, Home, Tool,
+    config::{atomic_write, private_dir, read_json, write_json},
+    hooks::{Action, Frontend},
+    queue,
+};
+
+const OWNER: &str = "--managed-ainotify-hook";
+const TURNS: &str = "cursor-turns";
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Deserialize)]
+struct AfterAgentResponse {
+    hook_event_name: String,
+    text: Option<String>,
+    conversation_id: Option<String>,
+    generation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Stop {
+    hook_event_name: String,
+    status: Option<String>,
+    conversation_id: Option<String>,
+    generation_id: Option<String>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Turn {
+    Candidate {
+        text: String,
+    },
+    Publishing {
+        id: Uuid,
+        occurred_at_ms: i64,
+        text: Option<String>,
+    },
+    Finished,
+}
+
+enum Input {
+    Response(String),
+    Stop(bool),
+}
+
+pub fn settings(home: Option<&Path>) -> Result<PathBuf> {
+    let dir = if let Some(home) = home {
+        home.to_path_buf()
+    } else if let Some(value) = env::var_os("CURSOR_HOOKS_HOME") {
+        PathBuf::from(value)
+    } else {
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        PathBuf::from(env::var_os(key).context("cannot locate user home")?).join(".cursor")
+    };
+    Ok(dir.join("hooks.json"))
+}
+
+pub fn update(path: &Path, home: &Home, binary: &Path, action: Action) -> Result<bool> {
+    let root = match fs::read(path) {
+        Ok(bytes) => {
+            let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+            serde_json::from_slice::<Value>(bytes).context("Cursor hooks.json is not valid JSON")?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            json!({"version": 1, "hooks": {}})
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut updated = root.clone();
+    let hooks = updated
+        .as_object_mut()
+        .context("Cursor hooks.json must be an object")?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("Cursor hooks must be an object")?;
+
+    let mut found = 0;
+    for (event, flag) in [
+        ("afterAgentResponse", "after-agent-response"),
+        ("stop", "stop"),
+    ] {
+        let entries = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("Cursor hook lists must be arrays")?;
+        let before = entries.len();
+        entries.retain(|entry| {
+            !entry
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| owned(command, flag))
+        });
+        if entries.len() != before {
+            found += 1;
+        }
+        if entries.is_empty() {
+            hooks.remove(event);
+        }
+    }
+
+    if matches!(action, Action::Status) {
+        return Ok(found == 2);
+    }
+    if matches!(action, Action::Remove) {
+        if found > 0 {
+            write_hooks(path, &updated)?;
+        }
+        return Ok(false);
+    }
+    if let Action::Install(frontend) = action {
+        let after = command(home, binary, "after-agent-response", frontend.as_ref())?;
+        let stop = command(home, binary, "stop", frontend.as_ref())?;
+        hooks
+            .entry("afterAgentResponse")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"command": after}));
+        hooks
+            .entry("stop")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"command": stop}));
+        if updated.get("version").is_none() {
+            updated
+                .as_object_mut()
+                .unwrap()
+                .insert("version".into(), json!(1));
+        }
+        write_hooks(path, &updated)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn write_hooks(path: &Path, value: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
+}
+
+fn owned(command: &str, event: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if let Some(encoded) =
+            command.strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+            && let Ok(bytes) = STANDARD.decode(encoded)
+        {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|word| u16::from_le_bytes([word[0], word[1]]))
+                .collect();
+            let script = String::from_utf16_lossy(&units);
+            return script.contains(OWNER) && script.contains(event);
+        }
+    }
+    command.contains(OWNER) && command.contains(event)
+}
+
+#[cfg(windows)]
+fn command(home: &Home, binary: &Path, event: &str, frontend: Option<&Frontend>) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let source = frontend
+        .map(Frontend::argument)
+        .transpose()?
+        .unwrap_or_default();
+    fn quote(path: &Path) -> Result<String> {
+        let path = path.to_str().context("hook path must be Unicode")?;
+        if path.contains(['\r', '\n']) {
+            bail!("hook path must stay on one line");
+        }
+        Ok(format!("'{}'", path.replace('\'', "''")))
+    }
+    let script = format!(
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        [Console]::In.ReadToEnd() | & {} --home {} hook cursor-ide --event={} {source}{}; exit $LASTEXITCODE",
+        quote(binary)?,
+        quote(&home.0)?,
+        event,
+        OWNER,
+    );
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Ok(format!(
+        "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+        STANDARD.encode(bytes)
+    ))
+}
+
+#[cfg(not(windows))]
+fn command(home: &Home, binary: &Path, event: &str, frontend: Option<&Frontend>) -> Result<String> {
+    let source = frontend
+        .map(Frontend::argument)
+        .transpose()?
+        .unwrap_or_default();
+    fn quote(path: &Path) -> Result<String> {
+        let value = path.to_str().context("hook path must be Unicode")?;
+        if value.contains(['\r', '\n']) {
+            bail!("hook path must stay on one line");
+        }
+        Ok(format!("'{}'", value.replace('\'', "'\\''")))
+    }
+    Ok(format!(
+        "{} --home {} hook cursor-ide --event={} {source}{}",
+        quote(binary)?,
+        quote(&home.0)?,
+        event,
+        OWNER
+    ))
+}
+
+fn key(value: Option<&str>, field: &str) -> Result<String> {
+    use std::fmt::Write as _;
+    let value = value
+        .filter(|value| !value.is_empty() && value.len() <= 120)
+        .with_context(|| format!("invalid Cursor {field}"))?;
+    // Hex paths preserve case distinctions on case-insensitive file systems.
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.bytes() {
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String");
+    }
+    Ok(encoded)
+}
+
+fn prune(root: &Path) -> Result<()> {
+    let marker = root.join("sweep");
+    if fs::metadata(&marker)
+        .and_then(|entry| entry.modified())
+        .ok()
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|age| age < SWEEP_INTERVAL)
+    {
+        return Ok(());
+    }
+    for folder in fs::read_dir(root)? {
+        let folder = folder?;
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(folder.path())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || entry.path().extension().is_none_or(|ext| ext != "json")
+            {
+                continue;
+            }
+            if entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age > RETENTION)
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        // A nonempty conversation stays in place.
+        let _ = fs::remove_dir(folder.path());
+    }
+    atomic_write(&marker, b"")
+}
+
+pub fn capture(
+    home: &Home,
+    frontend: Option<Frontend>,
+    event: &str,
+    mut input: impl Read,
+) -> Result<()> {
+    let mut json = Vec::new();
+    input
+        .by_ref()
+        .take(queue::HOOK_LIMIT + 1)
+        .read_to_end(&mut json)?;
+    if json.len() as u64 > queue::HOOK_LIMIT {
+        bail!("hook payload exceeded local input limit");
+    }
+    let json = json.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&json);
+    let Some(config) = Config::load(home)? else {
+        return Ok(());
+    };
+    let (conversation, generation, input) = match event {
+        "after-agent-response" => {
+            let payload: AfterAgentResponse =
+                serde_json::from_slice(json).context("invalid afterAgentResponse payload")?;
+            if payload.hook_event_name != "afterAgentResponse" || !config.include_message {
+                return Ok(());
+            }
+            let Some(text) = payload.text.filter(|text| !text.trim().is_empty()) else {
+                return Ok(());
+            };
+            (
+                payload.conversation_id,
+                payload.generation_id,
+                Input::Response(queue::limit(text, queue::BODY_LIMIT + 4)),
+            )
+        }
+        "stop" => {
+            let payload: Stop = serde_json::from_slice(json).context("invalid stop payload")?;
+            if payload.hook_event_name != "stop" {
+                return Ok(());
+            }
+            (
+                payload.conversation_id,
+                payload.generation_id,
+                Input::Stop(payload.status.as_deref() == Some("completed")),
+            )
+        }
+        _ => bail!("unknown Cursor hook event {event}"),
+    };
+
+    let folder = key(conversation.as_deref(), "conversation_id")?;
+    let generation_file = key(generation.as_deref(), "generation_id")? + ".json";
+    let root = home.0.join(TURNS);
+    private_dir(&root)?;
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("turns.lock"))?;
+    lease.lock().context("lock Cursor turn state")?;
+    let _ = prune(&root);
+    let path = root.join(folder).join(generation_file);
+    let existing = read_json::<Turn>(&path)?;
+    match input {
+        Input::Response(text) => {
+            if matches!(existing, None | Some(Turn::Candidate { .. })) {
+                write_json(&path, &Turn::Candidate { text })?;
+            }
+        }
+        Input::Stop(false) => {
+            // A late response for an aborted turn cannot become a new candidate.
+            if matches!(existing, None | Some(Turn::Candidate { .. })) {
+                write_json(&path, &Turn::Finished)?;
+            }
+        }
+        Input::Stop(true) => {
+            let (id, occurred_at_ms, text) = match existing {
+                Some(Turn::Finished) => return Ok(()),
+                Some(Turn::Publishing {
+                    id,
+                    occurred_at_ms,
+                    text,
+                }) => (id, occurred_at_ms, text),
+                candidate => {
+                    let text = match candidate {
+                        Some(Turn::Candidate { text }) if config.include_message => Some(text),
+                        _ => None,
+                    };
+                    let id = Uuid::new_v4();
+                    let occurred_at_ms = queue::now();
+                    // Record the same UUID and spool filename before attempting to enqueue.
+                    write_json(
+                        &path,
+                        &Turn::Publishing {
+                            id,
+                            occurred_at_ms,
+                            text: text.clone(),
+                        },
+                    )?;
+                    (id, occurred_at_ms, text)
+                }
+            };
+            let payload = serde_json::to_vec(&json!({
+                "hook_event_name": "Stop",
+                "session_id": conversation,
+                "turn_id": generation,
+                "last_assistant_message": text.filter(|_| config.include_message),
+                "cwd": env::current_dir().ok().map(|path| path.to_string_lossy().into_owned()),
+            }))?;
+            let frontend =
+                frontend.or_else(|| Frontend::new("cursor-ide".into(), "Cursor IDE".into()).ok());
+            if queue::capture_with_identity(
+                home,
+                Tool::CursorIde,
+                frontend,
+                payload.as_slice(),
+                Some((id, occurred_at_ms)),
+            )?
+            .is_some()
+            {
+                write_json(&path, &Turn::Finished)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn run_event(
+        home: &Home,
+        event: &str,
+        conversation: &str,
+        generation: &str,
+        data: Value,
+    ) -> Result<()> {
+        let mut payload = data;
+        payload["hook_event_name"] = json!(if event == "stop" {
+            "stop"
+        } else {
+            "afterAgentResponse"
+        });
+        payload["conversation_id"] = json!(conversation);
+        payload["generation_id"] = json!(generation);
+        capture(home, None, event, serde_json::to_vec(&payload)?.as_slice())
+    }
+
+    fn configured(path: &Path, include_message: bool) -> Home {
+        let home = Home(path.to_owned());
+        Config::new(
+            "Cursor test",
+            "http://127.0.0.1:8787",
+            "sample-local-writer-token-value",
+            include_message,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        home
+    }
+
+    fn events(home: &Home) -> Vec<Value> {
+        fs::read_dir(home.queue_path())
+            .unwrap()
+            .map(|file| {
+                read_json::<Value>(&file.unwrap().path()).unwrap().unwrap()["event"].clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_turns_preserve_bodies_and_duplicate_stops_stay_local() {
+        let temp = tempdir().unwrap();
+        let home = configured(temp.path(), true);
+        for (conversation, generation, text) in [
+            ("A", "first", "甲第一轮"),
+            ("a", "first", "乙独立会话"),
+            ("A", "second", "甲第二轮"),
+        ] {
+            run_event(
+                &home,
+                "after-agent-response",
+                conversation,
+                generation,
+                json!({"text":text}),
+            )
+            .unwrap();
+        }
+        run_event(&home, "stop", "A", "second", json!({"status":"aborted"})).unwrap();
+        // Concurrent callbacks for one turn must enqueue exactly once.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    run_event(&home, "stop", "A", "first", json!({"status":"completed"})).unwrap();
+                });
+            }
+        });
+        run_event(&home, "stop", "a", "first", json!({"status":"completed"})).unwrap();
+        run_event(&home, "stop", "A", "second", json!({"status":"completed"})).unwrap();
+        let events = events(&home);
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["session_id"] == "A" && event["message"] == "甲第一轮")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["session_id"] == "a" && event["message"] == "乙独立会话")
+        );
+        for entry in fs::read_dir(home.queue_path()).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        run_event(&home, "stop", "A", "first", json!({"status":"completed"})).unwrap();
+        assert_eq!(queue::status(&home).unwrap().pending, 0);
+    }
+
+    #[test]
+    fn failed_enqueue_reuses_the_prepared_event_identity() {
+        let temp = tempdir().unwrap();
+        let home = configured(temp.path(), true);
+        run_event(
+            &home,
+            "after-agent-response",
+            "session",
+            "generation",
+            json!({"text":"可重试正文"}),
+        )
+        .unwrap();
+        fs::write(home.queue_path(), b"queue path temporarily obstructed").unwrap();
+        assert!(
+            run_event(
+                &home,
+                "stop",
+                "session",
+                "generation",
+                json!({"status":"completed"})
+            )
+            .is_err()
+        );
+        let path = home
+            .0
+            .join(TURNS)
+            .join(key(Some("session"), "conversation").unwrap())
+            .join(key(Some("generation"), "generation").unwrap() + ".json");
+        let Some(Turn::Publishing { id, .. }) = read_json::<Turn>(&path).unwrap() else {
+            panic!("expected reserved identity")
+        };
+        fs::remove_file(home.queue_path()).unwrap();
+        run_event(
+            &home,
+            "stop",
+            "session",
+            "generation",
+            json!({"status":"completed"}),
+        )
+        .unwrap();
+        let event = &events(&home)[0];
+        assert_eq!(event["id"], id.to_string());
+        assert_eq!(event["message"], "可重试正文");
+    }
+
+    #[test]
+    fn forwarding_off_does_not_store_candidate_text() {
+        let temp = tempdir().unwrap();
+        let home = configured(temp.path(), false);
+        run_event(
+            &home,
+            "after-agent-response",
+            "session",
+            "generation",
+            json!({"text":"private fixture"}),
+        )
+        .unwrap();
+        assert!(!home.0.join(TURNS).exists());
+        run_event(
+            &home,
+            "stop",
+            "session",
+            "generation",
+            json!({"status":"completed"}),
+        )
+        .unwrap();
+        assert!(events(&home)[0]["message"].is_null());
+    }
+
+    #[test]
+    fn install_remove_preserves_unrelated_hooks() {
+        let temp = tempdir().unwrap();
+        let home = Home(temp.path().join("ainotify"));
+        fs::create_dir_all(&home.0).unwrap();
+        let path = temp.path().join(".cursor").join("hooks.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"hooks":{"stop":[{"command":"other"}]}}"#,
+        )
+        .unwrap();
+        let binary = temp.path().join("ai-notify-agent");
+        assert!(update(&path, &home, &binary, Action::Install(None)).unwrap());
+        let changed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(changed["hooks"]["stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            changed["hooks"]["afterAgentResponse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!update(&path, &home, &binary, Action::Remove).unwrap());
+        let restored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored["hooks"]["stop"].as_array().unwrap().len(), 1);
+        assert!(restored["hooks"].get("afterAgentResponse").is_none());
+    }
+}

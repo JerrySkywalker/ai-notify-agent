@@ -15,15 +15,17 @@ use crate::config::{Home, atomic_write};
 pub enum Tool {
     Codex,
     ClaudeCode,
+    CursorIde,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 2] = [Tool::Codex, Tool::ClaudeCode];
+    pub const ALL: [Tool; 3] = [Tool::Codex, Tool::ClaudeCode, Tool::CursorIde];
 
     pub fn key(self) -> &'static str {
         match self {
             Tool::Codex => "codex",
             Tool::ClaudeCode => "claude-code",
+            Tool::CursorIde => "cursor-ide",
         }
     }
 
@@ -31,6 +33,7 @@ impl Tool {
         match self {
             Tool::Codex => "Codex",
             Tool::ClaudeCode => "Claude Code",
+            Tool::CursorIde => "Cursor IDE",
         }
     }
 
@@ -38,6 +41,7 @@ impl Tool {
         let (env_key, default_dir, filename) = match self {
             Tool::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
             Tool::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+            Tool::CursorIde => return crate::cursor::settings(home),
         };
         let dir = if let Some(home) = home {
             home.to_path_buf()
@@ -74,7 +78,7 @@ impl Frontend {
         Ok(Self { id, label })
     }
 
-    fn argument(&self) -> Result<String> {
+    pub(crate) fn argument(&self) -> Result<String> {
         Ok(format!(
             "--frontend={} ",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
@@ -104,6 +108,9 @@ pub enum Action {
 }
 
 pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Action) -> Result<bool> {
+    if matches!(tool, Tool::CursorIde) {
+        return crate::cursor::update(path, home, binary, action);
+    }
     let root = match fs::read(path) {
         Ok(bytes) => {
             let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);

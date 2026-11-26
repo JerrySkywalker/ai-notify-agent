@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub const HOOK_LIMIT: u64 = 4 * 1024 * 1024;
-const BODY_LIMIT: usize = 128 * 1024;
+pub(crate) const BODY_LIMIT: usize = 128 * 1024;
 const ACTIVITY_LIMIT: usize = 60;
 
 #[derive(Deserialize)]
@@ -121,6 +121,16 @@ pub fn capture(
     frontend: Option<Frontend>,
     input: impl Read,
 ) -> Result<Option<Uuid>> {
+    capture_with_identity(home, tool, frontend, input, None)
+}
+
+pub(crate) fn capture_with_identity(
+    home: &Home,
+    tool: Tool,
+    frontend: Option<Frontend>,
+    input: impl Read,
+    identity: Option<(Uuid, i64)>,
+) -> Result<Option<Uuid>> {
     let Some(config) = Config::load(home)? else {
         return Ok(None);
     };
@@ -138,14 +148,15 @@ pub fn capture(
         .last_assistant_message
         .filter(|text| config.include_message && !text.trim().is_empty());
     let truncated = body.as_ref().is_some_and(|body| body.len() > BODY_LIMIT);
+    let (id, occurred_at_ms) = identity.unwrap_or_else(|| (Uuid::new_v4(), now()));
     let event = Event {
         schema_version: 1,
-        id: Uuid::new_v4(),
+        id,
         tool: tool.key().into(),
         frontend,
         kind: "turn.completed".into(),
         device_name: config.device_name,
-        occurred_at_ms: now(),
+        occurred_at_ms,
         project: hook
             .cwd
             .as_deref()
@@ -197,7 +208,7 @@ fn project_name(path: &str) -> Option<&str> {
         .filter(|part| !part.is_empty())
 }
 
-fn limit(mut text: String, max: usize) -> String {
+pub(crate) fn limit(mut text: String, max: usize) -> String {
     if text.len() > max {
         let boundary = (max.saturating_sub(3)..=max)
             .rev()
@@ -208,7 +219,7 @@ fn limit(mut text: String, max: usize) -> String {
     text
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
