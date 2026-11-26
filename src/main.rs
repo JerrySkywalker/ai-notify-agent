@@ -170,6 +170,9 @@ fn main() -> Result<()> {
             {
                 queue::capture_error(&home);
             }
+            if matches!(tool, Tool::Codex) {
+                println!("{{}}");
+            }
         }
     }
     Ok(())

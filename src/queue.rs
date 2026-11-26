@@ -18,6 +18,7 @@ use crate::{
 
 pub const HOOK_LIMIT: u64 = 4 * 1024 * 1024;
 const BODY_LIMIT: usize = 128 * 1024;
+const ACTIVITY_LIMIT: usize = 60;
 
 #[derive(Deserialize)]
 struct Hook {
@@ -49,6 +50,69 @@ struct Event {
 struct Pending {
     relay: String,
     event: Event,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Acknowledged,
+    Rejected,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub id: Uuid,
+    pub tool: String,
+    pub frontend: Option<Frontend>,
+    pub occurred_at_ms: i64,
+    pub state: DeliveryState,
+    pub acknowledged_at_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+impl DeliveryRecord {
+    fn queued(event: Event) -> Self {
+        Self {
+            id: event.id,
+            tool: event.tool,
+            frontend: event.frontend,
+            occurred_at_ms: event.occurred_at_ms,
+            state: DeliveryState::Queued,
+            acknowledged_at_ms: None,
+            error: None,
+        }
+    }
+}
+
+pub fn activity(home: &Home) -> Result<Vec<DeliveryRecord>> {
+    let mut records = std::collections::HashMap::new();
+    for (folder, state) in [
+        (home.queue_path(), DeliveryState::Queued),
+        (home.0.join("rejected"), DeliveryState::Rejected),
+    ] {
+        for path in files(&folder)?.into_iter().rev().take(ACTIVITY_LIMIT) {
+            if let Ok(Some(pending)) = read_json::<Pending>(&path) {
+                let mut record = DeliveryRecord::queued(pending.event);
+                record.state = state;
+                records.insert(record.id, record);
+            }
+        }
+    }
+    for path in files(&home.0.join("activity"))
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .take(ACTIVITY_LIMIT)
+    {
+        if let Ok(Some(record)) = read_json::<DeliveryRecord>(&path) {
+            records.insert(record.id, record);
+        }
+    }
+    let mut records: Vec<_> = records.into_values().collect();
+    records.sort_unstable_by_key(|record| std::cmp::Reverse((record.occurred_at_ms, record.id)));
+    records.truncate(ACTIVITY_LIMIT);
+    Ok(records)
 }
 
 pub fn capture(
@@ -239,13 +303,29 @@ impl Worker {
                 .send_json(&pending.event);
             match request {
                 Ok(response) if matches!(response.status().as_u16(), 200 | 201) => {
+                    let confirmed = now();
+                    let mut record = DeliveryRecord::queued(pending.event);
+                    record.state = DeliveryState::Acknowledged;
+                    record.acknowledged_at_ms = Some(confirmed);
+                    // Local history is optional when the queue has already received a Relay response.
+                    if let Err(error) = self.record_delivery(&path, &record) {
+                        eprintln!("AINotify activity: {error:#}");
+                    }
                     fs::remove_file(path)?;
                     sent += 1;
-                    status.last_sent_ms = Some(now());
+                    status.last_sent_ms = Some(confirmed);
                 }
                 Err(ureq::Error::StatusCode(code @ (400 | 409 | 413 | 415 | 422))) => {
+                    let error = format!("relay rejected an event (HTTP {code})");
+                    let mut record = DeliveryRecord::queued(pending.event);
+                    record.state = DeliveryState::Rejected;
+                    record.error = Some(error.clone());
+                    // Local history is optional when the queue has already received a Relay response.
+                    if let Err(error) = self.record_delivery(&path, &record) {
+                        eprintln!("AINotify activity: {error:#}");
+                    }
                     self.reject(&path)?;
-                    failure = Some(format!("relay rejected an event (HTTP {code})"));
+                    failure = Some(error);
                 }
                 Err(ureq::Error::StatusCode(code)) => {
                     failure = Some(format!("relay returned HTTP {code}; events remain queued"));
@@ -280,6 +360,19 @@ impl Worker {
             path,
             folder.join(path.file_name().context("missing queue filename")?),
         )?;
+        Ok(())
+    }
+    fn record_delivery(&self, path: &Path, record: &DeliveryRecord) -> Result<()> {
+        let folder = self.home.0.join("activity");
+        write_json(
+            &folder.join(path.file_name().context("missing queue filename")?),
+            record,
+        )?;
+        let saved = files(&folder)?;
+        let excess = saved.len().saturating_sub(ACTIVITY_LIMIT);
+        for expired in saved.into_iter().take(excess) {
+            let _ = fs::remove_file(expired);
+        }
         Ok(())
     }
 }
@@ -344,6 +437,13 @@ mod tests {
         assert_eq!(stored.project.as_deref(), Some("项目"));
         assert_eq!(stored.message.as_deref(), Some(message.as_str()));
         assert!(!fs::read_to_string(&queued[0]).unwrap().contains("prompt"));
+        let records = activity(&home).unwrap();
+        assert_eq!(records[0].id, stored.id);
+        assert!(
+            !serde_json::to_string(&records)
+                .unwrap()
+                .contains("最后消息")
+        );
         let subagent = br#"{"hook_event_name":"SubagentStop"}"#;
         assert!(
             capture(&home, Tool::ClaudeCode, None, &subagent[..])

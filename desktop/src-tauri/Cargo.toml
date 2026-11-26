@@ -1,0 +1,23 @@
+[package]
+name = "ainotify-desktop"
+version = "0.4.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ai-notify-agent = { path = "../.." }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+debug = "line-tables-only"

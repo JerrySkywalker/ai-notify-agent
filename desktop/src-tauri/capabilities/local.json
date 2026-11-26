@@ -1,0 +1,6 @@
+{
+  "identifier": "local",
+  "description": "Local AINotify settings and tray views",
+  "windows": ["main", "tray"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

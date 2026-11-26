@@ -109,6 +109,13 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
     }
 }
 
+pub fn read_desktop_appearance<T: serde::de::DeserializeOwned>(home: &Home) -> Result<Option<T>> {
+    read_json(&home.0.join("appearance.json"))
+}
+
+pub fn write_desktop_appearance<T: Serialize>(home: &Home, value: &T) -> Result<()> {
+    write_json(&home.0.join("appearance.json"), value)
+}
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
         Ok(bytes) => {

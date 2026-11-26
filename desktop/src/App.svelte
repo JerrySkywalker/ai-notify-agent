@@ -1,0 +1,347 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { bridge, native, type Appearance, type Delivery, type HookStatus, type Page, type Snapshot } from './bridge'
+  import { en, zh } from './i18n'
+
+  const tray = new URLSearchParams(window.location.search).has('tray')
+  const pages: { name: Page; icon: string }[] = [
+    { name: 'activity', icon: 'activity' }, { name: 'hooks', icon: 'hooks' },
+    { name: 'connection', icon: 'connection' }, { name: 'appearance', icon: 'appearance' },
+  ]
+  let page = $state<Page>('activity')
+  let data = $state<Snapshot>()
+  let appearance = $state<Appearance>({ language: 0, theme: 0, accent: 0 })
+  let systemDark = $state(false)
+  let chinese = $derived(appearance.language === 2 || (appearance.language === 0 && navigator.language.toLowerCase().startsWith('zh')))
+  let t = $derived(chinese ? zh : en)
+  let theme = $derived(['light', 'light', 'graphite', 'black'][appearance.theme === 0 && systemDark ? 2 : appearance.theme])
+  let accent = $derived(['jade', 'blue', 'violet'][appearance.accent])
+  let hooks = $state<HookStatus[]>([])
+  let busy = $state('')
+  let feedback = $state<{ text: string; detail?: string; error?: boolean }>()
+  let loadError = $state('')
+  let name = $state('')
+  let url = $state('')
+  let token = $state('')
+  let forward = $state(false)
+  let autostart = $state(false)
+  let verification = $state<{ device_id: string; checked_at_ms: number }>()
+  let detail = $state<Delivery>()
+  let dialog = $state<HTMLDialogElement>()
+  let last = $derived(data?.activity[0])
+  let pending = $derived(data?.status.pending ?? 0)
+  let ready = $derived(Boolean(data?.connection))
+  let edited = $derived(!data?.connection ||
+    name !== data.connection.device_name || url !== data.connection.relay ||
+    forward !== data.connection.include_message || Boolean(token.trim()))
+  let booting = true
+  let refreshing = false
+
+  $effect(() => { document.documentElement.lang = chinese ? 'zh-CN' : 'en' })
+  $effect(() => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.accent = accent })
+
+  function time(milliseconds: number | null | undefined, date = false) {
+    if (milliseconds == null) return '—'
+    const options: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
+    if (date) { options.month = 'short'; options.day = 'numeric' }
+    return new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en-US', options).format(milliseconds)
+  }
+
+  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', manual: t.testEvent }[key] ?? key)
+  const eventName = (event: Delivery) => event.frontend?.label ?? toolName(event.tool)
+  const deliveryLabel = (state: Delivery['state']) =>
+    state === 'acknowledged' ? t.acknowledged : state === 'rejected' ? t.rejected : t.waiting
+  const errorMessage = (error: unknown) => String(error instanceof Error ? error.message : error)
+
+  async function update() {
+    if (refreshing) return
+    refreshing = true
+    try {
+      const snapshot = await bridge.snapshot()
+      data = snapshot
+      loadError = ''
+      if (booting || tray) appearance = snapshot.appearance
+      if (booting) {
+        name = snapshot.connection?.device_name ?? ''
+        url = snapshot.connection?.relay ?? ''
+        forward = snapshot.connection?.include_message ?? false
+        if (native) {
+          try { autostart = await bridge.autostartStatus() } catch { autostart = false }
+        }
+        const destination = await bridge.destination()
+        const hash = !native ? window.location.hash.slice(1) : ''
+        const selected = pages.find(({ name }) => name === hash)?.name
+        page = destination ?? selected ?? (snapshot.connection ? 'activity' : 'connection')
+        if (page === 'hooks') hooks = await bridge.hookStatus()
+        booting = false
+      }
+    } catch (error) {
+      loadError = errorMessage(error)
+    } finally {
+      refreshing = false
+    }
+  }
+
+  onMount(() => {
+    const scheme = window.matchMedia('(prefers-color-scheme: dark)')
+    systemDark = scheme.matches
+    const setScheme = () => { systemDark = scheme.matches }
+    scheme.addEventListener('change', setScheme)
+    void update()
+    const poll = window.setInterval(update, 2500)
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    if (!tray) void bridge.onNavigate(async () => {
+      const destination = await bridge.destination()
+      if (destination) await go(destination)
+    }).then((stop) => { if (disposed) stop(); else unlisten = stop }).catch((error) => { loadError = errorMessage(error) })
+    return () => {
+      disposed = true
+      unlisten?.()
+      window.clearInterval(poll)
+      scheme.removeEventListener('change', setScheme)
+    }
+  })
+
+  async function go(target: Page) {
+    if (tray) return bridge.navigate(target)
+    page = target
+    feedback = undefined
+    if (target === 'hooks') await refreshHooks()
+  }
+
+  async function refreshHooks() {
+    try { hooks = await bridge.hookStatus() }
+    catch (error) { feedback = { text: t.unreadable, detail: errorMessage(error), error: true } }
+  }
+
+  async function changeHook(key: string, action: 'install' | 'remove') {
+    busy = key
+    try {
+      await bridge.changeHook(key, action)
+      feedback = { text: action === 'install' ? t.hookInstalled : t.hookRemoved, detail: toolName(key) }
+      await refreshHooks()
+    } catch (error) {
+      feedback = { text: t.hookError, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
+  }
+
+  async function save() {
+    busy = 'save'
+    verification = undefined
+    try {
+      const saved = await bridge.saveConnection({ device_name: name, relay: url, include_message: forward, token })
+      name = saved.device_name
+      url = saved.relay
+      token = ''
+      feedback = { text: t.saved }
+      await update()
+    } catch (error) {
+      feedback = { text: t.failed, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
+  }
+
+  async function check() {
+    busy = 'check'
+    try {
+      verification = await bridge.checkConnection()
+      feedback = { text: t.verified }
+    } catch (error) {
+      verification = undefined
+      feedback = { text: t.failed, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
+  }
+
+  async function toggleAutostart(enabled: boolean) {
+    const previous = autostart
+    autostart = enabled
+    busy = 'autostart'
+    try {
+      autostart = await bridge.setAutostart(enabled)
+      feedback = { text: autostart ? t.autostartOn : t.autostartOff }
+    } catch (error) {
+      autostart = previous
+      feedback = { text: t.autostartFailed, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
+  }
+
+  async function changeAppearance(key: keyof Appearance, value: number) {
+    const previous = $state.snapshot(appearance)
+    appearance = { ...appearance, [key]: value }
+    try { await bridge.saveAppearance($state.snapshot(appearance)); feedback = undefined }
+    catch (error) {
+      appearance = previous
+      feedback = { text: t.failed, detail: errorMessage(error), error: true }
+    }
+  }
+
+  async function sendTest() {
+    if (!ready) { await go('connection'); return }
+    busy = 'send'
+    try {
+      await bridge.sendTest()
+      feedback = { text: t.testQueued }
+      await update()
+    } catch (error) {
+      feedback = { text: t.failed, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
+  }
+
+  function showDetail(event: Delivery) {
+    detail = event
+    dialog?.showModal()
+  }
+</script>
+
+<svelte:window onkeydown={(event) => { if (tray && event.key === 'Escape') void bridge.closeTray() }} />
+
+{#if tray}
+  <div class="tray-panel">
+    <div class="tray-brand"><span class="brand-icon"></span><div><strong>AINotify</strong><small>{data?.connection?.device_name ?? t.localDevice}</small></div></div>
+    <div class="tray-status" class:warn={pending > 0 || !ready}>
+      <span class="dot"></span>
+      <strong>{ready ? pending > 0 ? `${pending} ${t.pending}` : t.configured : t.unconfigured}</strong>
+      {#if ready && !pending && data?.status.last_sent_ms}<small>{time(data.status.last_sent_ms)}</small>{/if}
+    </div>
+    {#if feedback}<p role="status" class="tray-feedback">{feedback.text}</p>{/if}
+    <div class="tray-actions">
+      <button onclick={() => go('activity')}>{t.showActivity}<span aria-hidden="true">↗</span></button>
+      <button onclick={() => go('connection')}>{t.settings}<span aria-hidden="true">↗</span></button>
+      <button onclick={sendTest} disabled={busy === 'send'}>{t.sendTest}<span aria-hidden="true">↗</span></button>
+      <button onclick={() => bridge.quit()}>{t.quit}</button>
+    </div>
+  </div>
+{:else}
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-icon"></span><div><strong>AINotify</strong><small>{t.desktop}</small></div></div>
+      <nav aria-label={t.settings}>
+        {#each pages as item}
+          <button aria-current={page === item.name ? 'page' : undefined} onclick={() => go(item.name)}>
+            <span aria-hidden="true" class="nav-icon {item.icon}"></span>{t[item.name]}
+          </button>
+        {/each}
+      </nav>
+      <div class="sidebar-footer">
+        <span class="dot" class:warn={!ready || Boolean(data?.status.last_error)}></span>
+        <div><strong>{data?.connection?.device_name ?? t.localDevice}</strong><small>{ready ? t.configured : t.unconfigured}</small></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="heading">
+        <div><h1>{t[page]}</h1><p>{t[`${page}Intro`]}</p></div>
+        {#if page === 'activity'}
+          <button class="primary" onclick={sendTest} disabled={busy === 'send'}><span aria-hidden="true">↗</span>{ready ? t.sendTest : t.openConnection}</button>
+        {:else if page === 'hooks'}
+          <button class="secondary" onclick={refreshHooks}><span aria-hidden="true">↻</span>{t.refreshHooks}</button>
+        {/if}
+      </div>
+
+      {#if !native}<div class="preview-note">{t.browserPreview}</div>{/if}
+      {#if loadError}<div class="feedback error" role="alert">{loadError}</div>{/if}
+      {#if feedback}
+        <div class="feedback" class:error={feedback.error} role="status"><strong>{feedback.text}</strong>{#if feedback.detail}<span>{feedback.detail}</span>{/if}</div>
+      {/if}
+
+      {#if !data && !loadError}
+        <p class="muted">{t.loading}</p>
+      {:else if page === 'activity'}
+        {#if data?.capture_error}<div class="feedback error" role="alert">{t.captureError}</div>{/if}
+        {#if !ready}<button class="connection-notice" onclick={() => go('connection')}>{t.needsRelay}<span aria-hidden="true">↗</span></button>{/if}
+        <div class="summary">
+          <div class:warn={pending > 0}><span>{t.pending}</span><strong>{pending}</strong></div>
+          <div><span>{t.lastConfirmed}</span><strong class:unconfirmed={!data?.status.last_sent_ms}>{data?.status.last_sent_ms ? time(data.status.last_sent_ms, true) : t.noConfirmation}</strong></div>
+          <div><span>{t.rejectedCount}</span><strong>{data?.status.rejected ?? 0}</strong></div>
+        </div>
+        {#if pending && data?.status.last_error}<div class="feedback error" role="status"><strong>{t.confirmWait}</strong><span>{data.status.last_error}</span></div>{/if}
+        {#if last}
+          <section class="delivery surface" aria-label={t.stage}>
+            <div class="section-title"><h2>{t.stage}</h2><span>{eventName(last)}</span></div>
+            <div class="stages">
+              <div><span class="stage-icon done">✓</span><div><strong>{last.tool === 'manual' ? t.testEvent : t.captured}</strong><small>{time(last.occurred_at_ms)}</small></div></div>
+              <div><span class="stage-icon done">✓</span><div><strong>{t.queued}</strong><small>{time(last.occurred_at_ms)}</small></div></div>
+              <div><span class="stage-icon" class:done={last.state === 'acknowledged'} class:warn={last.state !== 'acknowledged'}>{last.state === 'acknowledged' ? '✓' : last.state === 'rejected' ? '!' : '…'}</span><div><strong>{deliveryLabel(last.state)}</strong><small>{last.acknowledged_at_ms ? time(last.acknowledged_at_ms) : last.state === 'queued' ? t.confirmWait : last.error ?? ''}</small></div></div>
+            </div>
+          </section>
+        {/if}
+        <section class="events surface" aria-label={t.recent}>
+          <div class="section-title"><h2>{t.recent}</h2><button class="subtle" onclick={update} aria-label={t.refresh} title={t.refresh}>↻</button></div>
+          {#if data?.activity.length}
+            {#each data.activity as item (item.id)}
+              <button class="event-row" onclick={() => showDetail(item)} aria-label={`${t.openEvent}: ${eventName(item)}`}>
+                <span class="event-icon">{item.tool === 'manual' ? '↗' : '✓'}</span>
+                <span class="event-text"><strong>{eventName(item)}</strong><small>{item.tool === 'manual' ? t.testEvent : t.completed}</small></span>
+                <span class="event-status" class:warn={item.state === 'queued'} class:rejected={item.state === 'rejected'}><span class="dot"></span>{deliveryLabel(item.state)}</span>
+                <span class="event-time">{time(item.occurred_at_ms)}</span><span aria-hidden="true" class="chevron">›</span>
+              </button>
+            {/each}
+          {:else}
+            <div class="empty"><strong>{t.noEvents}</strong><p>{t.empty}</p></div>
+          {/if}
+        </section>
+      {:else if page === 'hooks'}
+        <section class="surface hook-list">
+          <div class="section-title"><h2>{t.hookTitle}</h2><span>{t.stop}</span></div>
+          {#each hooks as hook (hook.tool)}
+            {@const recent = data?.activity.find((item) => item.tool === hook.tool)}
+            <div class="hook-row">
+              <div class="hook-id"><div class="event-icon">{hook.tool === 'codex' ? 'C' : hook.tool === 'cursor-ide' ? 'U' : 'A'}</div>
+                <div><h3>{toolName(hook.tool)}</h3><p>{t.lastTrigger} · {recent ? time(recent.occurred_at_ms, true) : t.noTrigger}</p></div>
+              </div>
+              <div class="hook-actions">
+                <span class="pill" class:installed={hook.installed}>{hook.installed ? t.installed : hook.error ? t.unreadable : t.absent}</span>
+                {#if hook.installed !== null}
+                  <button class={hook.installed ? 'secondary' : 'primary'} disabled={busy === hook.tool} onclick={() => changeHook(hook.tool, hook.installed ? 'remove' : 'install')}>{hook.installed ? t.remove : t.install}</button>
+                {/if}
+              </div>
+              <div class="hook-meta">
+                {#if hook.path}<code>{hook.path}</code>{/if}
+                {#if hook.error}<p>{hook.error}</p>{:else if hook.installed}<p>{hook.tool === 'codex' ? t.codexAuth : t.authorization}</p>{/if}
+              </div>
+            </div>
+          {/each}
+        </section>
+      {:else if page === 'connection'}
+        <form class="surface settings" onsubmit={(event) => { event.preventDefault(); void save() }}>
+          <div class="section-title"><h2>{t.relayTitle}</h2></div>
+          <label>{t.device}<input required bind:value={name} autocomplete="off" placeholder="SKYFORGE-01" /></label>
+          <label>{t.relay}<input required bind:value={url} type="url" autocomplete="off" placeholder="https://relay.example.org" /></label>
+          <label>{t.token}<input bind:value={token} type="password" autocomplete="new-password" placeholder={ready ? t.storedToken : t.tokenHint} /></label>
+          <label class="toggle"><input type="checkbox" bind:checked={forward} /><span><strong>{t.forward}</strong><small>{t.forwardHelp}</small></span></label>
+          {#if native}
+            <label class="toggle"><input type="checkbox" checked={autostart} disabled={busy === 'autostart'} onchange={(event) => void toggleAutostart(event.currentTarget.checked)} /><span><strong>{t.autostart}</strong><small>{t.autostartHelp}</small></span></label>
+          {/if}
+          <div class="form-actions"><button class="primary" type="submit" disabled={Boolean(busy)}>{t.save}</button><button class="secondary" type="button" onclick={check} disabled={edited || Boolean(busy)}>{busy === 'check' ? t.checking : t.check}</button></div>
+          {#if verification && !edited}<p class="verified">{t.deviceId} <code>{verification.device_id}</code> · {time(verification.checked_at_ms, true)}</p>{/if}
+        </form>
+      {:else}
+        <div class="appearance-grid">
+          <section class="surface options">
+            <label>{t.language}<select value={appearance.language} onchange={(event) => changeAppearance('language', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>English</option><option value={2}>简体中文</option></select></label>
+            <label>{t.theme}<select value={appearance.theme} onchange={(event) => changeAppearance('theme', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>{t.light}</option><option value={2}>{t.graphite}</option><option value={3}>{t.black}</option></select></label>
+            <div class="accent-row"><strong>{t.accent}</strong><div aria-label={t.accent} class="swatches">
+              {#each [t.jade, t.blue, t.violet] as label, index}
+                <button class="swatch" aria-pressed={appearance.accent === index} onclick={() => changeAppearance('accent', index)}><span class={['jade', 'blue', 'violet'][index]}></span>{label}</button>
+              {/each}
+            </div></div>
+          </section>
+          <section class="surface theme-preview">
+            <div class="section-title"><h2>{t.preview}</h2></div>
+            <span class="pill installed"><span class="dot"></span>{t.acknowledged}</span><p>{t.previewHelp}</p>
+          </section>
+        </div>
+      {/if}
+    </main>
+  </div>
+  <dialog bind:this={dialog} aria-labelledby="event-heading">
+    {#if detail}
+      <div class="section-title"><h2 id="event-heading">{eventName(detail)}</h2><button class="subtle" aria-label={t.closeDetails} onclick={() => dialog?.close()}>×</button></div>
+      <dl><dt>{t.deliveryId}</dt><dd><code>{detail.id}</code></dd>
+        <dt>{t.captured}</dt><dd>{time(detail.occurred_at_ms, true)}</dd>
+        <dt>{t.queueReason}</dt><dd>{deliveryLabel(detail.state)}{#if detail.error} · {detail.error}{/if}</dd>
+        {#if detail.acknowledged_at_ms}<dt>{t.deliveryTime}</dt><dd>{time(detail.acknowledged_at_ms, true)}</dd>{/if}
+      </dl>
+    {/if}
+  </dialog>
+{/if}

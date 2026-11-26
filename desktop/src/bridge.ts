@@ -1,0 +1,83 @@
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+export type Page = 'activity' | 'hooks' | 'connection' | 'appearance'
+export type Appearance = { language: number; theme: number; accent: number }
+export type Connection = { device_name: string; relay: string; include_message: boolean }
+export type Delivery = {
+  id: string
+  tool: string
+  frontend: { id: string; label: string } | null
+  occurred_at_ms: number
+  state: 'queued' | 'acknowledged' | 'rejected'
+  acknowledged_at_ms: number | null
+  error: string | null
+}
+export type Snapshot = {
+  connection: Connection | null
+  status: { pending: number; rejected: number; last_sent_ms: number | null; last_error: string | null }
+  activity: Delivery[]
+  appearance: Appearance
+  capture_error: boolean
+}
+export type HookStatus = { tool: string; path: string | null; installed: boolean | null; error: string | null }
+type WriterCheck = { device_id: string; checked_at_ms: number }
+
+export const native = isTauri()
+const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000
+const mock: Snapshot = {
+  connection: { device_name: 'SKYFORGE-01', relay: 'https://relay.example.org', include_message: true },
+  status: { pending: 1, rejected: 0, last_sent_ms: minutesAgo(8), last_error: null },
+  activity: [
+    { id: '46e790b1-5a56-405d-8957-2f9df33a7435', tool: 'codex', frontend: { id: 'codex-cli', label: 'Codex CLI' }, occurred_at_ms: minutesAgo(2), state: 'queued', acknowledged_at_ms: null, error: null },
+    { id: 'efc6432b-bb81-4c46-b54f-2fe2ae0b6701', tool: 'claude-code', frontend: { id: 'claude-terminal', label: 'Claude Code' }, occurred_at_ms: minutesAgo(8), state: 'acknowledged', acknowledged_at_ms: minutesAgo(8), error: null },
+    { id: '55f038b4-fb2e-4acf-b08e-1feea9bfe50a', tool: 'manual', frontend: null, occurred_at_ms: minutesAgo(22), state: 'acknowledged', acknowledged_at_ms: minutesAgo(22), error: null }
+  ],
+  appearance: { language: 0, theme: 0, accent: 0 }, capture_error: false,
+}
+const mockHooks: HookStatus[] = [
+  { tool: 'codex', path: '~/.codex/hooks.json', installed: true, error: null },
+  { tool: 'claude-code', path: '~/.claude/settings.json', installed: false, error: null },
+  { tool: 'cursor-ide', path: '~/.cursor/hooks.json', installed: false, error: null }
+]
+let previewPage: Page | null = null
+
+export const bridge = {
+  snapshot: async (): Promise<Snapshot> => native ? invoke('snapshot') : structuredClone(mock),
+  hookStatus: async (): Promise<HookStatus[]> => native ? invoke('hook_status') : structuredClone(mockHooks),
+  changeHook: async (key: string, action: 'install' | 'remove'): Promise<void> => {
+    if (native) return invoke('change_hook', { key, action })
+    const hook = mockHooks.find((item) => item.tool === key)
+    if (hook) hook.installed = action === 'install'
+  },
+  saveConnection: async (input: Connection & { token: string }): Promise<Connection> => {
+    if (native) return invoke('save_connection', { input })
+    const { device_name, relay, include_message } = input
+    mock.connection = { device_name, relay, include_message }
+    return mock.connection
+  },
+  checkConnection: async (): Promise<WriterCheck> => native ? invoke('check_connection') : { device_id: 'preview-device', checked_at_ms: Date.now() },
+  saveAppearance: async (appearance: Appearance): Promise<void> => {
+    if (native) return invoke('save_appearance', { appearance })
+    mock.appearance = { ...appearance }
+  },
+  sendTest: async (): Promise<string> => {
+    if (native) return invoke('send_test')
+    const id = crypto.randomUUID()
+    mock.activity.unshift({ id, tool: 'manual', frontend: null, occurred_at_ms: Date.now(), state: 'queued', acknowledged_at_ms: null, error: null })
+    mock.status.pending++
+    return id
+  },
+  navigate: async (page: Page): Promise<void> => {
+    if (native) return invoke('open_page', { page })
+    previewPage = page
+    window.location.hash = page
+  },
+  destination: async (): Promise<Page | null> => native ? invoke('take_navigation') : previewPage,
+  onNavigate: (callback: () => void) => native ? listen('ainotify:navigate', callback) : Promise.resolve(() => {}),
+  closeTray: async (): Promise<void> => { if (native) await invoke('close_tray') },
+  quit: async (): Promise<void> => { if (native) await invoke('exit_app') },
+  autostartStatus: async (): Promise<boolean> => native ? invoke('autostart_status') : false,
+  setAutostart: async (enabled: boolean): Promise<boolean> =>
+    native ? invoke('set_autostart', { enabled }) : enabled,
+}
