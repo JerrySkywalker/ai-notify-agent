@@ -122,9 +122,11 @@ pub fn snapshot(collector: State<'_, Collector>) -> Reply<Snapshot> {
     })())
 }
 
+const DESKTOP_HOOKS: [Tool; 3] = [Tool::Codex, Tool::ClaudeCode, Tool::CursorIde];
+
 #[tauri::command]
 pub fn hook_status(collector: State<'_, Collector>) -> Vec<HookStatus> {
-    Tool::ALL
+    DESKTOP_HOOKS
         .into_iter()
         .map(|tool| {
             let mut row = HookStatus {
@@ -158,7 +160,7 @@ pub fn hook_status(collector: State<'_, Collector>) -> Vec<HookStatus> {
 #[tauri::command]
 pub fn change_hook(collector: State<'_, Collector>, key: String, action: HookAction) -> Reply<()> {
     reply((|| {
-        let tool = Tool::ALL
+        let tool = DESKTOP_HOOKS
             .into_iter()
             .find(|tool| tool.key() == key)
             .context("unknown AI integration")?;

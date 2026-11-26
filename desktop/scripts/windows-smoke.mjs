@@ -20,6 +20,7 @@ const scratch = join(output, 'windows-' + new Date().toISOString().replace(/[:.]
 const home = join(scratch, 'state')
 const codex = join(scratch, 'codex-config')
 const claude = join(scratch, 'claude-config')
+const cursor = join(scratch, 'cursor-config')
 const reader = randomBytes(30).toString('hex')
 const writer = randomBytes(30).toString('hex')
 const hookFile = join(codex, 'hooks.json')
@@ -30,10 +31,11 @@ let connection
 let current
 let service
 
-for (const directory of [home, codex, claude]) mkdirSync(directory, { recursive: true })
+for (const directory of [home, codex, claude, cursor]) mkdirSync(directory, { recursive: true })
 writeFileSync(join(home, 'appearance.json'), JSON.stringify({language: 1, theme: 1, accent: 0}))
 writeFileSync(hookFile, JSON.stringify({ hooks: { Stop: [{ hooks: [otherHook] }] } }))
 writeFileSync(join(claude, 'settings.json'), JSON.stringify({ fixture: true }))
+writeFileSync(join(cursor, 'hooks.json'), JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: 'fixture-other-hook' }] } }))
 
 async function wait(label, check, deadline = 18_000) {
   const start = Date.now()
@@ -98,7 +100,7 @@ async function startDesktop(show) {
   launchNumber++
   connection = undefined
   current = launch(desktopExe, show ? ['--show'] : [], {
-    AINOTIFY_HOME: home, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude,
+    AINOTIFY_HOME: home, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude, CURSOR_HOOKS_HOME: cursor,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, 'webview-' + launchNumber),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
   })
@@ -178,8 +180,15 @@ try {
   await claudeRow.getByRole('button', { name: 'Remove', exact: true }).click()
   await claudeRow.getByText('Not installed', { exact: true }).waitFor()
   assert.equal(readJson(join(claude, 'settings.json')).fixture, true)
+  const cursorRow = page.locator('.hook-row').filter({ has: heading(page, 'Cursor IDE') })
+  await cursorRow.getByRole('button', { name: 'Install', exact: true }).click()
+  await cursorRow.getByText('Written to config', { exact: true }).waitFor()
+  assert.equal(readJson(join(cursor, 'hooks.json')).hooks.stop.length, 1)
+  await cursorRow.getByRole('button', { name: 'Remove', exact: true }).click()
+  await cursorRow.getByText('Not installed', { exact: true }).waitFor()
+  assert.deepEqual(readJson(join(cursor, 'hooks.json')).hooks, { afterFileEdit: [{ command: 'fixture-other-hook' }] })
   await page.screenshot({ path: join(scratch, 'hooks-light.png') })
-  checks.push('both Hook lifecycles preserve unrelated configuration')
+  checks.push('Codex, Claude Code and Cursor Hook lifecycles preserve unrelated configuration')
 
   await role(page, 'Appearance').click()
   await page.getByLabel('Theme').selectOption('2')

@@ -11,6 +11,7 @@
   let page = $state<Page>('activity')
   let data = $state<Snapshot>()
   let appearance = $state<Appearance>({ language: 0, theme: 0, accent: 0 })
+  let savingAppearance = $state(false)
   let systemDark = $state(false)
   let chinese = $derived(appearance.language === 2 || (appearance.language === 0 && navigator.language.toLowerCase().startsWith('zh')))
   let t = $derived(chinese ? zh : en)
@@ -47,7 +48,7 @@
     return new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en-US', options).format(milliseconds)
   }
 
-  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', manual: t.testEvent }[key] ?? key)
+  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', 'copilot-cli': 'GitHub Copilot CLI', manual: t.testEvent }[key] ?? key)
   const eventName = (event: Delivery) => event.frontend?.label ?? toolName(event.tool)
   const deliveryLabel = (state: Delivery['state']) =>
     state === 'acknowledged' ? t.acknowledged : state === 'rejected' ? t.rejected : t.waiting
@@ -166,13 +167,15 @@
   }
 
   async function changeAppearance(key: keyof Appearance, value: number) {
+    if (savingAppearance) return
+    savingAppearance = true
     const previous = $state.snapshot(appearance)
     appearance = { ...appearance, [key]: value }
     try { await bridge.saveAppearance($state.snapshot(appearance)); feedback = undefined }
     catch (error) {
       appearance = previous
       feedback = { text: t.failed, detail: errorMessage(error), error: true }
-    }
+    } finally { savingAppearance = false }
   }
 
   async function sendTest() {
@@ -318,11 +321,11 @@
       {:else}
         <div class="appearance-grid">
           <section class="surface options">
-            <label>{t.language}<select value={appearance.language} onchange={(event) => changeAppearance('language', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>English</option><option value={2}>简体中文</option></select></label>
-            <label>{t.theme}<select value={appearance.theme} onchange={(event) => changeAppearance('theme', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>{t.light}</option><option value={2}>{t.graphite}</option><option value={3}>{t.black}</option></select></label>
+            <label>{t.language}<select value={appearance.language} disabled={savingAppearance} onchange={(event) => changeAppearance('language', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>English</option><option value={2}>简体中文</option></select></label>
+            <label>{t.theme}<select value={appearance.theme} disabled={savingAppearance} onchange={(event) => changeAppearance('theme', Number(event.currentTarget.value))}><option value={0}>{t.system}</option><option value={1}>{t.light}</option><option value={2}>{t.graphite}</option><option value={3}>{t.black}</option></select></label>
             <div class="accent-row"><strong>{t.accent}</strong><div aria-label={t.accent} class="swatches">
               {#each [t.jade, t.blue, t.violet] as label, index}
-                <button class="swatch" aria-pressed={appearance.accent === index} onclick={() => changeAppearance('accent', index)}><span class={['jade', 'blue', 'violet'][index]}></span>{label}</button>
+                <button class="swatch" aria-pressed={appearance.accent === index} disabled={savingAppearance} onclick={() => changeAppearance('accent', index)}><span class={['jade', 'blue', 'violet'][index]}></span>{label}</button>
               {/each}
             </div></div>
           </section>
