@@ -176,6 +176,8 @@ fn main() -> Result<()> {
                 if matches!(tool, Tool::CursorIde) {
                     let event = event.as_deref().context("Cursor hook requires --event")?;
                     ai_notify_agent::cursor::capture(&home, source, event, input)
+                } else if matches!(tool, Tool::CopilotCli) {
+                    ai_notify_agent::copilot::capture(&home, source, input)
                 } else {
                     queue::capture(&home, tool, source, input).map(|_| ())
                 }
@@ -183,7 +185,7 @@ fn main() -> Result<()> {
             if result.is_err() {
                 queue::capture_error(&home);
             }
-            if matches!(tool, Tool::Codex | Tool::CursorIde) {
+            if matches!(tool, Tool::Codex | Tool::CursorIde | Tool::CopilotCli) {
                 println!("{{}}");
             }
         }

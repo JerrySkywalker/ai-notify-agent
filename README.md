@@ -1,6 +1,6 @@
 # AINotify Agent
 
-Rust collector for Codex and Claude Code. A main Stop event is recorded locally and posted to your relay. A running sender retries delivery after network interruptions.
+Rust collector for Codex, Claude Code, Cursor IDE and GitHub Copilot CLI. A main completion event is recorded locally and posted to your relay. A running sender retries delivery after network interruptions.
 
 ## Windows
 
@@ -62,3 +62,15 @@ Set a stable frontend ID and a display label if you want to separate desktop, CL
     ai-notify-agent hooks install codex --tool-home path/to/config --frontend-id codex-desktop --frontend-label "Codex Desktop"
 
 If several frontends share the same Hook config, install without a fixed frontend and set AINOTIFY_FRONTEND_ID and AINOTIFY_FRONTEND_LABEL separately in each frontend's launch environment. The Hook must inherit those variables. A label bound at install time takes precedence over the launch environment. Use the same ID for that frontend across devices, even when renaming its label. Hooks without a label continue to collect events under the tool's unspecified frontend.
+## Project hooks for Cursor and Copilot
+
+Use a project directory and point `--tool-home` at its hook directory. Use the CLI binary that should stay in place when the collector is upgraded.
+
+```powershell
+ai-notify-agent hooks install cursor-ide --tool-home .cursor
+ai-notify-agent hooks install copilot-cli --tool-home .github/hooks
+```
+
+Use the same tool and hook directory with `hooks status` or `hooks remove`. For Copilot CLI, review the project through the CLI's own folder trust flow. The collector emits a completion event from `agentStop`. The event carries the source and session identity. It leaves the reply and transcript on the workstation.
+
+Cursor IDE uses `afterAgentResponse` and `stop` to forward the last reply when message forwarding is enabled. It correlates conversation and generation IDs before enqueuing.

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod copilot;
 pub mod cursor;
 pub mod hooks;
 pub mod queue;
