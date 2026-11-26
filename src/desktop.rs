@@ -38,6 +38,7 @@ const CHECK: usize = 101;
 const SAMPLE: usize = 102;
 const CODEX: usize = 103;
 const CLAUDE: usize = 104;
+const SHOW: usize = 105;
 
 #[derive(Parser)]
 struct Options {
@@ -441,6 +442,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
     }
     if message == WM_COMMAND && ((w >> 16) & 0xffff) == 0 {
         let action = w & 0xffff;
+        if action == SHOW {
+            show(window);
+            return 0;
+        }
         if matches!(action, SAVE | CHECK | SAMPLE | CODEX | CLAUDE) {
             with_controls(|controls| {
                 let result = match action {

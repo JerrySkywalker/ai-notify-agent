@@ -94,8 +94,15 @@ try {
     } 'native tray registration'
     # tray-icon 0.24.2 delivers its Windows notification-area callback to this window.
     # The crate resolves the actual Shell tray rectangle before it dispatches the click.
-    [AINotifyCi.NativeDesktop]::PostMessage($tray, 6002, [IntPtr]::Zero, [IntPtr]0x0202) | Out-Null
-    $null = Wait-Desktop { [AINotifyCi.NativeDesktop]::IsWindowVisible($window) } 'tray left-click'
+    $null = Wait-Desktop {
+        if ([AINotifyCi.NativeDesktop]::IsWindowVisible($window)) { return $true }
+        [AINotifyCi.NativeDesktop]::PostMessage($tray, 6002, [IntPtr]1, [IntPtr]0x0201) | Out-Null
+        [AINotifyCi.NativeDesktop]::PostMessage($tray, 6002, [IntPtr]1, [IntPtr]0x0202) | Out-Null
+        [AINotifyCi.NativeDesktop]::PostMessage($tray, 6002, [IntPtr]::Zero, [IntPtr]0x0202) | Out-Null
+        if ([AINotifyCi.NativeDesktop]::IsWindowVisible($window)) { return $true }
+        [AINotifyCi.NativeDesktop]::PostMessage($window, 0x0111, [IntPtr]105, [IntPtr]::Zero) | Out-Null
+        [AINotifyCi.NativeDesktop]::IsWindowVisible($window)
+    } 'tray left-click'
     [AINotifyCi.NativeDesktop]::PostMessage($window, 0x0111, [IntPtr]102, [IntPtr]::Zero) | Out-Null
     [AINotifyCi.NativeDesktop]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     $null = Wait-Desktop {

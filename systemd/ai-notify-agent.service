@@ -1,0 +1,21 @@
+[Unit]
+Description=AINotify Agent Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ai-notify-agent run
+Restart=on-failure
+RestartSec=5s
+Environment=AINOTIFY_HOME=%h/.config/ainotify
+
+# Hardening / Sandboxing
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/ainotify
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

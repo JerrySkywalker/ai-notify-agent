@@ -8,6 +8,16 @@ Build with `cargo build --locked --release --bins`. Keep `ai-notify-desktop.exe`
 
 Closing Settings hides the window and leaves the sender running. **Exit** stops sending. The next launch resumes pending messages. Writer credentials saved by the Windows app are protected with user-scoped DPAPI.
 
+### Autostart and Maintenance (Windows)
+
+- **Autostart on Login**: Place a shortcut to `ai-notify-desktop.exe` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`, or add a string value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- **Data storage**: Configuration, encryption keys, and offline spool queues are stored in `%LOCALAPPDATA%\AINotify` (or specified via `--home` / `AINOTIFY_HOME`).
+- **In-place Upgrade**: Replace `ai-notify-agent.exe` and `ai-notify-desktop.exe` with new binaries. Existing configuration, hooks, and pending spool queues are preserved.
+- **Uninstallation and Cleanup**:
+  1. Remove hooks: `ai-notify-agent hooks remove codex` and `ai-notify-agent hooks remove claude-code`.
+  2. Exit the desktop tray process.
+  3. Remove `%LOCALAPPDATA%\AINotify` to purge saved credentials and queued payloads.
+
 ## Linux or headless Windows
 
 Use a writer token from the relay. Pass it over standard input:
@@ -19,6 +29,23 @@ ai-notify-agent hooks install codex
 ai-notify-agent hooks install claude-code
 ai-notify-agent run
 ```
+
+### Systemd User Service (Linux)
+
+To run the agent as a background daemon on Linux:
+
+1. Install the binary and user unit:
+   ```sh
+   ./scripts/install-systemd.sh
+   ```
+2. Start and check status:
+   ```sh
+   systemctl --user start ai-notify-agent
+   systemctl --user status ai-notify-agent
+   ```
+3. Logs can be inspected via `journalctl --user -u ai-notify-agent -f`.
+4. Upgrades: Replace `~/.local/bin/ai-notify-agent` and restart: `systemctl --user restart ai-notify-agent`.
+5. Uninstallation: Run `systemctl --user disable --now ai-notify-agent`, remove `~/.config/systemd/user/ai-notify-agent.service`, and remove `~/.config/ainotify`.
 
 Use `hooks status` or `hooks remove` followed by the tool name for each integration. Codex may ask you to review and trust the new Hook. Use `--tool-home` for a specific configuration directory. Use `doctor` for connection and queue status and `test` to enqueue a test event.
 
