@@ -9,7 +9,7 @@ export const en = {
   refresh: 'Refresh status', refreshHooks: 'Refresh hooks',
   pending: 'Pending', rejectedCount: 'Rejected', lastConfirmed: 'Last confirmed',
   noConfirmation: 'Waiting for the first event', recent: 'Recent activity',
-  stage: 'Latest delivery', captured: 'Captured', queued: 'Queued', acknowledged: 'Relay confirmed',
+  stage: 'Delivery progress', captured: 'Captured', queued: 'Queued', acknowledged: 'Relay confirmed',
   rejected: 'Rejected by Relay', waiting: 'Awaiting Relay', noEvents: 'No events yet',
   empty: 'Finish a task in an AI tool with a Hook installed, or send a test.',
   testEvent: 'Test event', completed: 'Task completed',
@@ -40,6 +40,8 @@ export const en = {
   autostartOn: 'Launch at sign-in enabled',
   autostartOff: 'Launch at sign-in disabled',
   autostartFailed: 'Could not update launch at sign-in',
+  minimize: 'Minimize', maximize: 'Maximize', restore: 'Restore', closeWindow: 'Close window',
+  windowError: 'Window controls unavailable', connectionVerified: 'Relay verified', manageHooks: 'Manage Hooks',
 } as const
 
 export const zh: Record<keyof typeof en, string> = {
@@ -53,7 +55,7 @@ export const zh: Record<keyof typeof en, string> = {
   refresh: '刷新状态', refreshHooks: '刷新 Hooks',
   pending: '待发送', rejectedCount: '被拒绝', lastConfirmed: '上次确认',
   noConfirmation: '等待第一条事件', recent: '最近活动',
-  stage: '最新传输', captured: '已采集', queued: '已入队', acknowledged: '已到 Relay',
+  stage: '投递进度', captured: '已采集', queued: '已入队', acknowledged: '已到 Relay',
   rejected: 'Relay 已拒绝', waiting: '等待 Relay', noEvents: '暂无活动',
   empty: '在已安装 Hook 的 AI 工具中完成任务，或发送一条测试。',
   testEvent: '测试事件', completed: '任务完成',
@@ -84,6 +86,8 @@ export const zh: Record<keyof typeof en, string> = {
   autostartOn: '已开启登录自启',
   autostartOff: '已关闭登录自启',
   autostartFailed: '无法更新登录自启',
+  minimize: '最小化', maximize: '最大化', restore: '还原窗口', closeWindow: '关闭窗口',
+  windowError: '窗口控制不可用', connectionVerified: 'Relay 已验证', manageHooks: '管理 Hooks',
 }
 
 export type Text = Record<keyof typeof en, string>

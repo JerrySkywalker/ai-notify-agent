@@ -121,7 +121,7 @@ async function pageFor(tray) {
 function sendWindow(action) {
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Owner', String(current.pid), '-Action', action], { encoding: 'utf8', windowsHide: true })
   assert.equal(result.status, 0, result.stderr)
-  if (action === 'memory') return JSON.parse(result.stdout)
+  if (action === 'memory' || action === 'frame') return JSON.parse(result.stdout)
   if (result.stdout.trim()) console.log(result.stdout.trim())
 }
 
@@ -146,6 +146,31 @@ try {
   let page = await pageFor(false)
   page.setDefaultTimeout(10_000)
   await heading(page, 'Connection').waitFor()
+  await wait('native maximize hit target', () => sendWindow('frame').snap_hit === 9)
+  await role(page, 'Maximize').click()
+  await role(page, 'Restore').waitFor()
+  assert.equal(sendWindow('frame').maximized, true)
+  await role(page, 'Restore').click()
+  await role(page, 'Maximize').waitFor()
+  assert.equal(sendWindow('frame').maximized, false)
+  await page.locator('.titlebar-drag').dblclick()
+  await role(page, 'Restore').waitFor()
+  await role(page, 'Restore').click()
+  await role(page, 'Maximize').waitFor()
+  await role(page, 'Minimize').click()
+  await wait('native minimize', () => sendWindow('frame').minimized)
+  sendWindow('restore')
+  await wait('native restore', () => !sendWindow('frame').minimized)
+  sendWindow('narrow')
+  await page.screenshot({ path: join(scratch, 'connection-narrow.png') })
+  await wait('narrow navigation without horizontal overflow', () => page.evaluate(() => {
+    const body = document.querySelector('main')
+    if (window.innerWidth >= 610 || body.scrollWidth > body.clientWidth) {
+      throw new Error(`Viewport ${window.innerWidth}, main client ${body.clientWidth}, main scroll ${body.scrollWidth}`)
+    }
+    return true
+  }))
+  checks.push('custom caption, Win32 maximize hit target, double click, minimize and narrow layout')
   await page.getByLabel('Device name').fill('CI · Windows')
   await page.getByLabel('Relay URL').fill(relayUrl)
   await page.getByLabel('Writer token').fill(writer)
@@ -217,7 +242,7 @@ try {
   await page.getByRole('button', { name: '查看事件: Codex', exact: true }).waitFor()
   await page.getByText('等待 Relay', { exact: true }).first().waitFor()
   await page.screenshot({ path: join(scratch, 'activity-pending-graphite.png') })
-  sendWindow('close')
+  await role(page, '关闭窗口').click()
   await wait('settings closed', () => page.isClosed())
   assert.equal(current.exitCode, null)
   await delay(600)
@@ -225,7 +250,9 @@ try {
   sendWindow('tray')
   let reopened = await pageFor(true)
   await reopened.getByText('1 待发送', { exact: true }).waitFor()
-  await reopened.keyboard.press('Escape').catch(() => {})
+  await role(reopened, '查看活动').press('Escape').catch((error) => {
+    if (!reopened.isClosed()) throw error
+  })
   await wait('Escape closes tray popup', () => reopened.isClosed())
   sendWindow('tray')
   reopened = await pageFor(true)

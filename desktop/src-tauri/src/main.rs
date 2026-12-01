@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod commands;
+#[cfg(target_os = "windows")]
+mod window_chrome;
 
 use std::{
     path::{Path, PathBuf},
@@ -61,12 +63,16 @@ fn show_main(app: &AppHandle, page: Option<&str>) -> tauri::Result<()> {
         window.emit("ainotify:navigate", ())?;
         window
     } else {
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("AINotify")
+            .decorations(!cfg!(target_os = "windows"))
             .inner_size(1070.0, 700.0)
-            .min_inner_size(740.0, 530.0)
+            .min_inner_size(460.0, 400.0)
             .center()
-            .build()?
+            .build()?;
+        #[cfg(target_os = "windows")]
+        window_chrome::enable_snap_hover(&window)?;
+        window
     };
     window.show()?;
     window.set_focus()

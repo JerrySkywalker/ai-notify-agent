@@ -1,4 +1,4 @@
-param([int]$Owner, [ValidateSet('close','tray','memory')] [string]$Action)
+param([int]$Owner, [ValidateSet('close','tray','memory','frame','restore','narrow')] [string]$Action)
 $ErrorActionPreference = 'Stop'
 if ($Action -eq 'memory') {
     $processes = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId
@@ -24,6 +24,15 @@ public static class AINotifySmokeWindow {
     [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint owner);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Bounds rect);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string windowClass, string title);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder output, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder output, int size);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
@@ -31,7 +40,7 @@ public static class AINotifySmokeWindow {
     [StructLayout(LayoutKind.Sequential)] struct Bounds { public int left, top, right, bottom; }
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconId id, out Bounds rect);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out long point);
-    public static bool Send(int owner, bool tray) {
+    static IntPtr Find(int owner, bool tray) {
         IntPtr match = IntPtr.Zero;
         EnumWindows((window, extra) => {
             uint actual;
@@ -45,6 +54,28 @@ public static class AINotifySmokeWindow {
             match = window;
             return false;
         }, IntPtr.Zero);
+        return match;
+    }
+    public static string Frame(int owner) {
+        var window = Find(owner, false);
+        if (window == IntPtr.Zero) throw new InvalidOperationException("Main window unavailable");
+        var hitTarget = FindWindowEx(window, IntPtr.Zero, "AINotifySnapButton", null);
+        var hit = hitTarget == IntPtr.Zero ? -1 : SendMessage(hitTarget, 0x84, IntPtr.Zero, IntPtr.Zero).ToInt32();
+        Bounds client;
+        if (!GetClientRect(window, out client)) throw new InvalidOperationException("Missing client rectangle");
+        return String.Format("{{\"maximized\":{0},\"minimized\":{1},\"snap_hit\":{2},\"width\":{3},\"dpi\":{4}}}",
+            IsZoomed(window).ToString().ToLowerInvariant(), IsIconic(window).ToString().ToLowerInvariant(), hit, client.right, GetDpiForWindow(window));
+    }
+    public static bool Resize(int owner, bool narrow) {
+        var window = Find(owner, false);
+        if (window == IntPtr.Zero) return false;
+        if (!narrow) return ShowWindowAsync(window, 9);
+        SetThreadDpiAwarenessContext((IntPtr)(-4)); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        uint dpi = GetDpiForWindow(window);
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, (int)(500 * dpi / 96), (int)(500 * dpi / 96), 0x16);
+    }
+    public static bool Send(int owner, bool tray) {
+        var match = Find(owner, tray);
         if (tray && match != IntPtr.Zero) {
             long point;
             var cursor = GetCursorPos(out point);
@@ -60,6 +91,11 @@ public static class AINotifySmokeWindow {
     }
 }
 '@
+if ($Action -eq 'frame') { [AINotifySmokeWindow]::Frame($Owner); exit }
+if ($Action -in 'restore','narrow') {
+    if (![AINotifySmokeWindow]::Resize($Owner, $Action -eq 'narrow')) { throw "Could not $Action AINotify process $Owner." }
+    exit
+}
 if (-not [AINotifySmokeWindow]::Send($Owner, $Action -eq 'tray')) {
     throw "Could not send $Action to AINotify process $Owner."
 }
