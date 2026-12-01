@@ -122,7 +122,12 @@ pub fn snapshot(collector: State<'_, Collector>) -> Reply<Snapshot> {
     })())
 }
 
-const DESKTOP_HOOKS: [Tool; 3] = [Tool::Codex, Tool::ClaudeCode, Tool::CursorIde];
+const DESKTOP_HOOKS: [Tool; 4] = [
+    Tool::Codex,
+    Tool::ClaudeCode,
+    Tool::CursorIde,
+    Tool::OpenCode,
+];
 
 #[tauri::command]
 pub fn hook_status(collector: State<'_, Collector>) -> Vec<HookStatus> {

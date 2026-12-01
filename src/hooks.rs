@@ -17,14 +17,17 @@ pub enum Tool {
     ClaudeCode,
     CursorIde,
     CopilotCli,
+    #[value(name = "opencode")]
+    OpenCode,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 4] = [
+    pub const ALL: [Tool; 5] = [
         Tool::Codex,
         Tool::ClaudeCode,
         Tool::CursorIde,
         Tool::CopilotCli,
+        Tool::OpenCode,
     ];
 
     pub fn key(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Tool {
             Tool::ClaudeCode => "claude-code",
             Tool::CursorIde => "cursor-ide",
             Tool::CopilotCli => "copilot-cli",
+            Tool::OpenCode => "opencode",
         }
     }
 
@@ -42,6 +46,7 @@ impl Tool {
             Tool::ClaudeCode => "Claude Code",
             Tool::CursorIde => "Cursor IDE",
             Tool::CopilotCli => "GitHub Copilot CLI",
+            Tool::OpenCode => "OpenCode",
         }
     }
 
@@ -51,6 +56,7 @@ impl Tool {
             Tool::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
             Tool::CursorIde => return crate::cursor::settings(home),
             Tool::CopilotCli => return crate::copilot::settings(home),
+            Tool::OpenCode => return crate::opencode::settings(home),
         };
         let dir = if let Some(home) = home {
             home.to_path_buf()
@@ -117,6 +123,9 @@ pub enum Action {
 }
 
 pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Action) -> Result<bool> {
+    if matches!(tool, Tool::OpenCode) {
+        return crate::opencode::update(path, home, binary, action);
+    }
     if matches!(tool, Tool::CopilotCli) {
         return crate::copilot::update(path, home, binary, action);
     }

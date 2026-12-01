@@ -39,6 +39,17 @@ enum Command {
         #[arg(long, default_value = "AINotify test message")]
         message: String,
     },
+    /// Record a terminal background job outcome using a stable producer and job ID.
+    CompleteJob {
+        #[arg(long)]
+        producer: String,
+        #[arg(long)]
+        job_id: String,
+        #[arg(long, value_enum)]
+        outcome: queue::JobOutcome,
+        #[arg(long)]
+        message_stdin: bool,
+    },
     Hooks {
         #[command(subcommand)]
         action: HookAction,
@@ -139,6 +150,26 @@ fn main() -> Result<()> {
             }
         }
         Command::Test { message } => println!("{}", queue::test_event(&home, message)?),
+        Command::CompleteJob {
+            producer,
+            job_id,
+            outcome,
+            message_stdin,
+        } => {
+            let mut body = String::new();
+            if message_stdin {
+                io::stdin()
+                    .take(queue::HOOK_LIMIT + 1)
+                    .read_to_string(&mut body)?;
+                if body.len() as u64 > queue::HOOK_LIMIT {
+                    bail!("job details exceed local input limit");
+                }
+            }
+            println!(
+                "{}",
+                queue::complete_job(&home, producer, job_id, outcome, body)?
+            );
+        }
         Command::Hooks { action } => {
             let (tool, tool_home, action) = match action {
                 HookAction::Install {
@@ -178,6 +209,8 @@ fn main() -> Result<()> {
                     ai_notify_agent::cursor::capture(&home, source, event, input)
                 } else if matches!(tool, Tool::CopilotCli) {
                     ai_notify_agent::copilot::capture(&home, source, input)
+                } else if matches!(tool, Tool::OpenCode) {
+                    ai_notify_agent::opencode::capture(&home, source, input)
                 } else {
                     queue::capture(&home, tool, source, input).map(|_| ())
                 }

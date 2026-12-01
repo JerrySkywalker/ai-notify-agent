@@ -53,7 +53,7 @@ struct Pending {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CodexStop {
+struct CaptureRecord {
     id: Uuid,
     occurred_at_ms: i64,
     queued: bool,
@@ -181,7 +181,10 @@ pub(crate) fn capture_with_identity(
         message_truncated: truncated,
     };
     let id = match codex_key {
-        Some(key) => enqueue_codex_stop(home, config.relay, event, key)?,
+        Some(key) => enqueue_once(home, config.relay, event, key, "codex-stops")?,
+        None if matches!(tool, Tool::OpenCode) && identity.is_some() => {
+            enqueue_once(home, config.relay, event, id, "opencode-completions")?
+        }
         None => enqueue(home, config.relay, event)?,
     };
     Ok(Some(id))
@@ -211,7 +214,7 @@ fn import_queued_codex_stops(home: &Home, directory: &Path) -> Result<()> {
             if !path.try_exists()? {
                 write_json(
                     &path,
-                    &CodexStop {
+                    &CaptureRecord {
                         id: event.id,
                         occurred_at_ms: event.occurred_at_ms,
                         queued: true,
@@ -223,8 +226,14 @@ fn import_queued_codex_stops(home: &Home, directory: &Path) -> Result<()> {
     crate::config::atomic_write(&marker, b"")
 }
 
-fn enqueue_codex_stop(home: &Home, relay: String, mut event: Event, key: Uuid) -> Result<Uuid> {
-    let directory = home.0.join("codex-stops");
+fn enqueue_once(
+    home: &Home,
+    relay: String,
+    mut event: Event,
+    key: Uuid,
+    scope: &str,
+) -> Result<Uuid> {
+    let directory = home.0.join(scope);
     private_dir(&directory)?;
     let lease = OpenOptions::new()
         .read(true)
@@ -232,13 +241,15 @@ fn enqueue_codex_stop(home: &Home, relay: String, mut event: Event, key: Uuid) -
         .create(true)
         .truncate(false)
         .open(directory.join("capture.lock"))?;
-    lease.lock().context("lock Codex Stop capture")?;
-    import_queued_codex_stops(home, &directory)?;
+    lease.lock().context("lock completion capture")?;
+    if scope == "codex-stops" {
+        import_queued_codex_stops(home, &directory)?;
+    }
     let path = directory.join(format!("{key}.json"));
-    let mut stop = match read_json::<CodexStop>(&path)? {
+    let mut stop = match read_json::<CaptureRecord>(&path)? {
         Some(stop) => stop,
         None => {
-            let stop = CodexStop {
+            let stop = CaptureRecord {
                 id: key,
                 occurred_at_ms: event.occurred_at_ms,
                 queued: false,
@@ -258,6 +269,48 @@ fn enqueue_codex_stop(home: &Home, relay: String, mut event: Event, key: Uuid) -
         write_json(&path, &stop)?;
     }
     Ok(stop.id)
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum JobOutcome {
+    Success,
+    Failure,
+}
+
+pub fn complete_job(
+    home: &Home,
+    producer: String,
+    job_id: String,
+    outcome: JobOutcome,
+    body: String,
+) -> Result<Uuid> {
+    let config = Config::load(home)?.context("AINotify is not configured")?;
+    if job_id.is_empty() || job_id.len() > 512 || job_id.chars().any(char::is_control) {
+        bail!("use a job ID of 1 to 512 bytes without control characters");
+    }
+    let label = match outcome {
+        JobOutcome::Success => "Background job completed",
+        JobOutcome::Failure => "Background job failed",
+    };
+    let namespace = serde_json::json!(["ainotify:background-job", producer, job_id]);
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, namespace.to_string().as_bytes());
+    let frontend = Frontend::new(producer, label.into())?;
+    let body = (config.include_message && !body.trim().is_empty()).then_some(body);
+    let event = Event {
+        schema_version: 1,
+        id,
+        tool: "background-job".into(),
+        frontend: Some(frontend),
+        kind: "turn.completed".into(),
+        device_name: config.device_name,
+        occurred_at_ms: now(),
+        project: None,
+        session_id: Some(job_id),
+        turn_id: None,
+        message_truncated: body.as_ref().is_some_and(|text| text.len() > BODY_LIMIT),
+        message: body.map(|body| limit(body, BODY_LIMIT)),
+    };
+    enqueue_once(home, config.relay, event, id, "background-completions")
 }
 
 pub fn test_event(home: &Home, message: String) -> Result<Uuid> {

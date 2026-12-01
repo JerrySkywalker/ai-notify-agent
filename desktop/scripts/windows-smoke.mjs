@@ -21,6 +21,7 @@ const home = join(scratch, 'state')
 const codex = join(scratch, 'codex-config')
 const claude = join(scratch, 'claude-config')
 const cursor = join(scratch, 'cursor-config')
+const opencode = join(scratch, 'opencode-config')
 const reader = randomBytes(30).toString('hex')
 const writer = randomBytes(30).toString('hex')
 const hookFile = join(codex, 'hooks.json')
@@ -31,11 +32,12 @@ let connection
 let current
 let service
 
-for (const directory of [home, codex, claude, cursor]) mkdirSync(directory, { recursive: true })
+for (const directory of [home, codex, claude, cursor, join(opencode, 'plugins')]) mkdirSync(directory, { recursive: true })
 writeFileSync(join(home, 'appearance.json'), JSON.stringify({language: 1, theme: 1, accent: 0}))
 writeFileSync(hookFile, JSON.stringify({ hooks: { Stop: [{ hooks: [otherHook] }] } }))
 writeFileSync(join(claude, 'settings.json'), JSON.stringify({ fixture: true }))
 writeFileSync(join(cursor, 'hooks.json'), JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: 'fixture-other-hook' }] } }))
+writeFileSync(join(opencode, 'plugins', 'other.js'), '// unrelated OpenCode fixture')
 
 async function wait(label, check, deadline = 18_000) {
   const start = Date.now()
@@ -100,7 +102,7 @@ async function startDesktop(show) {
   launchNumber++
   connection = undefined
   current = launch(desktopExe, show ? ['--show'] : [], {
-    AINOTIFY_HOME: home, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude, CURSOR_HOOKS_HOME: cursor,
+    AINOTIFY_HOME: home, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude, CURSOR_HOOKS_HOME: cursor, OPENCODE_CONFIG_DIR: opencode,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, 'webview-' + launchNumber),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
   })
@@ -212,8 +214,15 @@ try {
   await cursorRow.getByRole('button', { name: 'Remove', exact: true }).click()
   await cursorRow.getByText('Not installed', { exact: true }).waitFor()
   assert.deepEqual(readJson(join(cursor, 'hooks.json')).hooks, { afterFileEdit: [{ command: 'fixture-other-hook' }] })
+  const openCodeRow = page.locator('.hook-row').filter({ has: heading(page, 'OpenCode') })
+  await openCodeRow.getByRole('button', { name: 'Install', exact: true }).click()
+  await openCodeRow.getByText('Written to config', { exact: true }).waitFor()
+  assert.ok(existsSync(join(opencode, 'plugins', 'ainotify.js')))
+  await openCodeRow.getByRole('button', { name: 'Remove', exact: true }).click()
+  await openCodeRow.getByText('Not installed', { exact: true }).waitFor()
+  assert.deepEqual(readdirSync(join(opencode, 'plugins')), ['other.js'])
   await page.screenshot({ path: join(scratch, 'hooks-light.png') })
-  checks.push('Codex, Claude Code and Cursor Hook lifecycles preserve unrelated configuration')
+  checks.push('Codex, Claude Code, Cursor and OpenCode Hook lifecycles preserve unrelated configuration')
 
   await role(page, 'Appearance').click()
   await page.getByLabel('Theme').selectOption('2')

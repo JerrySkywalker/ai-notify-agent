@@ -51,7 +51,9 @@
     return new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en-US', options).format(milliseconds)
   }
 
-  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', 'copilot-cli': 'GitHub Copilot CLI', manual: t.testEvent }[key] ?? key)
+  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', 'copilot-cli': 'GitHub Copilot CLI', opencode: 'OpenCode', manual: t.testEvent }[key] ?? key)
+  const hookInitial = (key: string) => ({ codex: 'C', 'cursor-ide': 'U', 'claude-code': 'A', opencode: 'O' }[key] ?? '?')
+  const hookHelp = (key: string) => ({ codex: t.codexAuth, opencode: t.openCodeHelp }[key] ?? t.authorization)
   const eventName = (event: Delivery) => event.frontend?.label ?? toolName(event.tool)
   const deliveryLabel = (state: Delivery['state']) =>
     state === 'acknowledged' ? t.acknowledged : state === 'rejected' ? t.rejected : t.waiting
@@ -283,7 +285,7 @@
           {#each hooks as hook (hook.tool)}
             {@const recent = data?.activity.find((item) => item.tool === hook.tool)}
             <div class="hook-row">
-              <div class="hook-id"><div class="event-icon">{hook.tool === 'codex' ? 'C' : hook.tool === 'cursor-ide' ? 'U' : 'A'}</div>
+              <div class="hook-id"><div class="event-icon">{hookInitial(hook.tool)}</div>
                 <div><h3>{toolName(hook.tool)}</h3><p>{t.lastTrigger} · {recent ? time(recent.occurred_at_ms, true) : t.noTrigger}</p></div>
               </div>
               <div class="hook-actions">
@@ -294,7 +296,7 @@
               </div>
               <div class="hook-meta">
                 {#if hook.path}<code>{hook.path}</code>{/if}
-                {#if hook.error}<p class="hook-problem">{hook.error}</p>{:else if hook.installed}<p>{hook.tool === 'codex' ? t.codexAuth : t.authorization}</p>{/if}
+                {#if hook.error}<p class="hook-problem">{hook.error}</p>{:else if hook.installed}<p>{hookHelp(hook.tool)}</p>{/if}
               </div>
             </div>
           {/each}

@@ -38,7 +38,8 @@ const mock: Snapshot = {
 const mockHooks: HookStatus[] = [
   { tool: 'codex', path: '~/.codex/hooks.json', installed: true, error: null },
   { tool: 'claude-code', path: '~/.claude/settings.json', installed: false, error: null },
-  { tool: 'cursor-ide', path: '~/.cursor/hooks.json', installed: false, error: null }
+  { tool: 'cursor-ide', path: '~/.cursor/hooks.json', installed: false, error: null },
+  { tool: 'opencode', path: '~/.config/opencode/plugins/ainotify.js', installed: false, error: null }
 ]
 let previewPage: Page | null = null
 
