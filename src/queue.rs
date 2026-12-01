@@ -52,6 +52,13 @@ struct Pending {
     event: Event,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CodexStop {
+    id: Uuid,
+    occurred_at_ms: i64,
+    queued: bool,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
@@ -148,7 +155,13 @@ pub(crate) fn capture_with_identity(
         .last_assistant_message
         .filter(|text| config.include_message && !text.trim().is_empty());
     let truncated = body.as_ref().is_some_and(|body| body.len() > BODY_LIMIT);
-    let (id, occurred_at_ms) = identity.unwrap_or_else(|| (Uuid::new_v4(), now()));
+    let codex_key = if identity.is_none() && matches!(tool, Tool::Codex) {
+        codex_stop_key(hook.session_id.as_deref(), hook.turn_id.as_deref())
+    } else {
+        None
+    };
+    let (id, occurred_at_ms) =
+        identity.unwrap_or_else(|| (codex_key.unwrap_or_else(Uuid::new_v4), now()));
     let event = Event {
         schema_version: 1,
         id,
@@ -167,7 +180,84 @@ pub(crate) fn capture_with_identity(
         message: body.map(|text| limit(text, BODY_LIMIT)),
         message_truncated: truncated,
     };
-    Ok(Some(enqueue(home, config.relay, event)?))
+    let id = match codex_key {
+        Some(key) => enqueue_codex_stop(home, config.relay, event, key)?,
+        None => enqueue(home, config.relay, event)?,
+    };
+    Ok(Some(id))
+}
+
+fn codex_stop_key(session: Option<&str>, turn: Option<&str>) -> Option<Uuid> {
+    let session = session.filter(|id| !id.trim().is_empty())?;
+    let turn = turn.filter(|id| !id.trim().is_empty())?;
+    let identity = serde_json::json!(["ainotify:codex-stop", session, turn]).to_string();
+    Some(Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes()))
+}
+
+fn import_queued_codex_stops(home: &Home, directory: &Path) -> Result<()> {
+    let marker = directory.join("imported");
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    for path in files(&home.queue_path())? {
+        let Ok(Some(Pending { event, .. })) = read_json::<Pending>(&path) else {
+            continue;
+        };
+        if event.tool != Tool::Codex.key() {
+            continue;
+        }
+        if let Some(key) = codex_stop_key(event.session_id.as_deref(), event.turn_id.as_deref()) {
+            let path = directory.join(format!("{key}.json"));
+            if !path.try_exists()? {
+                write_json(
+                    &path,
+                    &CodexStop {
+                        id: event.id,
+                        occurred_at_ms: event.occurred_at_ms,
+                        queued: true,
+                    },
+                )?;
+            }
+        }
+    }
+    crate::config::atomic_write(&marker, b"")
+}
+
+fn enqueue_codex_stop(home: &Home, relay: String, mut event: Event, key: Uuid) -> Result<Uuid> {
+    let directory = home.0.join("codex-stops");
+    private_dir(&directory)?;
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("capture.lock"))?;
+    lease.lock().context("lock Codex Stop capture")?;
+    import_queued_codex_stops(home, &directory)?;
+    let path = directory.join(format!("{key}.json"));
+    let mut stop = match read_json::<CodexStop>(&path)? {
+        Some(stop) => stop,
+        None => {
+            let stop = CodexStop {
+                id: key,
+                occurred_at_ms: event.occurred_at_ms,
+                queued: false,
+            };
+            write_json(&path, &stop)?;
+            stop
+        }
+    };
+    if !stop.queued {
+        event.id = stop.id;
+        event.occurred_at_ms = stop.occurred_at_ms;
+        // A retry after writing the spool can finish the reservation without replacing the reply.
+        if !pending_path(home, &event).try_exists()? {
+            enqueue(home, relay, event)?;
+        }
+        stop.queued = true;
+        write_json(&path, &stop)?;
+    }
+    Ok(stop.id)
 }
 
 pub fn test_event(home: &Home, message: String) -> Result<Uuid> {
@@ -193,11 +283,15 @@ pub fn test_event(home: &Home, message: String) -> Result<Uuid> {
     )
 }
 
+fn pending_path(home: &Home, event: &Event) -> PathBuf {
+    home.queue_path()
+        .join(format!("{:016}-{}.json", event.occurred_at_ms, event.id))
+}
+
 fn enqueue(home: &Home, relay: String, event: Event) -> Result<Uuid> {
-    private_dir(&home.queue_path())?;
-    let filename = format!("{:016}-{}.json", event.occurred_at_ms, event.id);
+    let path = pending_path(home, &event);
     let id = event.id;
-    write_json(&home.queue_path().join(filename), &Pending { relay, event })?;
+    write_json(&path, &Pending { relay, event })?;
     Ok(id)
 }
 
@@ -417,6 +511,98 @@ fn client(relay: &str) -> ureq::Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_replays_are_deduplicated_before_and_after_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().into());
+        Config::new(
+            "PC",
+            "http://127.0.0.1:8787",
+            "fixture-local-writer-token",
+            true,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        let mut payload = serde_json::json!({
+            "hook_event_name": "Stop", "session_id": "session", "turn_id": "turn",
+            "last_assistant_message": "相同正文"
+        });
+        let raw = payload.to_string();
+        let ids = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        capture(&home, Tool::Codex, None, raw.as_bytes())
+                            .unwrap()
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        let queued = files(&home.queue_path()).unwrap();
+        assert_eq!(queued.len(), 1);
+        let event = read_json::<Pending>(&queued[0]).unwrap().unwrap().event;
+        assert_eq!(event.message.as_deref(), Some("相同正文"));
+        fs::remove_file(&queued[0]).unwrap();
+        let tagged = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        assert_eq!(
+            capture(&home, Tool::Codex, Some(tagged), raw.as_bytes()).unwrap(),
+            Some(ids[0])
+        );
+        assert!(files(&home.queue_path()).unwrap().is_empty());
+
+        payload["turn_id"] = serde_json::json!("another-turn");
+        let next = capture(&home, Tool::Codex, None, payload.to_string().as_bytes()).unwrap();
+        assert_ne!(next, Some(ids[0]));
+        payload["session_id"] = serde_json::json!("another-session");
+        let other = capture(&home, Tool::Codex, None, payload.to_string().as_bytes()).unwrap();
+        assert_ne!(other, next);
+        assert_eq!(files(&home.queue_path()).unwrap().len(), 2);
+
+        // An older callback without a turn ID might represent a distinct turn.
+        payload["turn_id"] = serde_json::Value::Null;
+        let older = payload.to_string();
+        let first = capture(&home, Tool::Codex, None, older.as_bytes()).unwrap();
+        assert_ne!(
+            capture(&home, Tool::Codex, None, older.as_bytes()).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn codex_imports_the_original_identity_of_queued_legacy_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().into());
+        Config::new(
+            "PC",
+            "http://127.0.0.1:8787",
+            "fixture-local-writer-token",
+            true,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        let payload =
+            br#"{"hook_event_name":"Stop","session_id":"old-session","turn_id":"old-turn"}"#;
+        let old = Uuid::new_v4();
+        capture_with_identity(&home, Tool::Codex, None, &payload[..], Some((old, 100))).unwrap();
+        assert_eq!(
+            capture(&home, Tool::Codex, None, &payload[..]).unwrap(),
+            Some(old)
+        );
+        let queued = files(&home.queue_path()).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            read_json::<Pending>(&queued[0]).unwrap().unwrap().event.id,
+            old
+        );
+    }
 
     #[test]
     fn stop_capture_preserves_the_reply_and_excludes_subagents() {

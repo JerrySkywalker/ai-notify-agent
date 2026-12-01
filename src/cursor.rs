@@ -549,6 +549,46 @@ mod tests {
         assert_eq!(event["message"], "可重试正文");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn long_windows_turn_paths_publish_the_exact_reply_once() {
+        let temp = tempdir().unwrap();
+        let home = configured(&temp.path().join("deep-collector".repeat(8)), true);
+        let conversation = "77b4ef49-ea53-4afc-a69b-036122ebc19c";
+        let generation = "42c65370-9a6b-48b6-8a9d-c3a498c081b7";
+        let turn = home
+            .0
+            .join(TURNS)
+            .join(key(Some(conversation), "conversation").unwrap())
+            .join(key(Some(generation), "generation").unwrap() + ".json");
+        assert!(turn.as_os_str().len() > 260);
+        run_event(
+            &home,
+            "after-agent-response",
+            conversation,
+            generation,
+            json!({"text":"真实长路径中文正文"}),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            run_event(
+                &home,
+                "stop",
+                conversation,
+                generation,
+                json!({"status":"completed"}),
+            )
+            .unwrap();
+        }
+        let queued = events(&home);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["message"], "真实长路径中文正文");
+        assert!(matches!(
+            read_json::<Turn>(&turn).unwrap(),
+            Some(Turn::Finished)
+        ));
+    }
+
     #[test]
     fn forwarding_off_does_not_store_candidate_text() {
         let temp = tempdir().unwrap();

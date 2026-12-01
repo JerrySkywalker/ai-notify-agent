@@ -135,10 +135,20 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("file has no parent directory")?;
     private_dir(dir)?;
+    // tempfile persists through Win32 directly, which needs extended-length paths.
+    #[cfg(windows)]
+    let full_dir = fs::canonicalize(dir)?;
+    #[cfg(windows)]
+    let (dir, target) = (
+        full_dir.as_path(),
+        full_dir.join(path.file_name().context("file has no name")?),
+    );
+    #[cfg(not(windows))]
+    let target = path;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
+    file.persist(target)?;
     Ok(())
 }
 
