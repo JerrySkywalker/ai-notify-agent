@@ -340,13 +340,16 @@
       </div>
     </aside>
 
-    <main class:trace-page={page === 'trace'}>
+    <main class:trace-page={page === 'trace'} class:sources-page={page === 'sources'}>
       <div class="heading">
         <div><h1>{t[page]}</h1><p>{t[`${page}Intro`]}</p></div>
         {#if page === 'activity'}
           <button class="primary" onclick={sendTest} disabled={busy === 'send'}><span aria-hidden="true">↗</span>{ready ? t.sendTest : t.openConnection}</button>
         {:else if page === 'hooks'}
-          <button class="secondary" onclick={refreshHooks}><span aria-hidden="true">↻</span>{t.refreshHooks}</button>
+          <div class="hook-heading-actions">
+            <button class="secondary" onclick={() => go('sources')}>{t.sources}</button>
+            <button class="secondary" onclick={refreshHooks}><span aria-hidden="true">↻</span>{t.refreshHooks}</button>
+          </div>
         {/if}
       </div>
 
@@ -385,7 +388,7 @@
       {:else if page === 'trace'}
         <TraceWorkbench {chinese} />
       {:else if page === 'sources'}
-        <CaptureSources {chinese} />
+        <CaptureSources {chinese} openHooks={() => go('hooks')} />
       {:else if page === 'hooks'}
         <section class="surface hook-list">
           <div class="section-title"><h2>{t.hookTitle}</h2><span>{t.stop}</span></div>

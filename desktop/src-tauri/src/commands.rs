@@ -4,9 +4,7 @@ use std::{
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool,
-    codex_lifecycle::{self, Binding, CodexFrontend, Operation},
-    config,
+    Config, Home, Tool, capture_policy, config,
     hooks::{self, Action},
     queue, trace_query,
 };
@@ -164,22 +162,54 @@ pub async fn trace_turn_anchor(
 }
 
 #[tauri::command]
-pub async fn codex_lifecycle_status(collector: State<'_, Collector>) -> Reply<Vec<Binding>> {
+pub async fn capture_configuration(
+    collector: State<'_, Collector>,
+) -> Reply<capture_policy::Configuration> {
     let home = collector.home.clone();
-    let binary = collector.binary.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = Tool::Codex.settings(None)?;
-        codex_lifecycle::update(
-            &path,
-            &home,
-            &binary,
-            CodexFrontend::Desktop,
-            Operation::Status,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
+    reply(
+        tauri::async_runtime::spawn_blocking(move || capture_policy::configuration(&home))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn capture_preview(
+    collector: State<'_, Collector>,
+    edit: capture_policy::Edit,
+) -> Reply<Vec<capture_policy::Change>> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || capture_policy::preview(&home, edit))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn capture_apply(
+    collector: State<'_, Collector>,
+    edit: capture_policy::Edit,
+) -> Reply<capture_policy::State> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || capture_policy::apply(&home, edit))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn capture_rollback(
+    collector: State<'_, Collector>,
+    revision: u32,
+) -> Reply<capture_policy::State> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || capture_policy::rollback(&home, revision))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
 }
 
 #[tauri::command]

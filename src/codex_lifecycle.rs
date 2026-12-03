@@ -7,26 +7,11 @@ use serde_json::{Value, json};
 
 use crate::{
     Home, Tool,
+    capture_catalog::CODEX_HOOKS,
     config::atomic_write,
     hooks::{Frontend, command_with_event, owns_trace},
     trace,
 };
-
-const EVENTS: &[(&str, &str)] = &[
-    ("SessionStart", "Session start"),
-    ("UserPromptSubmit", "Prompt submitted"),
-    ("PreModelRequest", "Model request"),
-    ("PostModelRequest", "Model result"),
-    ("PreToolUse", "Tool start"),
-    ("PostToolUse", "Tool result"),
-    ("PermissionRequest", "Permission requested"),
-    ("PreCompact", "Context compaction start"),
-    ("PostCompact", "Context compaction result"),
-    ("SubagentStart", "Subagent start"),
-    ("SubagentStop", "Subagent stop"),
-    ("Interrupt", "Interrupt observed"),
-    ("Stop", "Stop observed"),
-];
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Operation {
@@ -89,10 +74,11 @@ pub fn update(
     if matches!(operation, Operation::Install) {
         trace::prepare(home)?;
     }
-    let mut result = Vec::with_capacity(EVENTS.len());
+    let mut result = Vec::with_capacity(CODEX_HOOKS.len());
     let mut found_managed = false;
-    for &(name, label) in EVENTS {
-        let title = format!("AI Notify — {label}");
+    for hook in CODEX_HOOKS {
+        let name = hook.native;
+        let title = format!("AI Notify — {}", hook.title);
         let mut replacement = if matches!(operation, Operation::Install) {
             Some(json!({
                 "type": "command",
@@ -183,7 +169,7 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         let run = |op| update(&path, &home, &binary, CodexFrontend::Cli, op).unwrap();
-        assert_eq!(run(Operation::Preview).len(), EVENTS.len());
+        assert_eq!(run(Operation::Preview).len(), CODEX_HOOKS.len());
         assert!(!home.0.exists());
         run(Operation::Install);
         let bytes = fs::read(&path).unwrap();

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Home, codex_rollout,
+    Home,
+    capture_catalog::{Source, hook_action},
+    capture_policy::Policy,
+    codex_rollout,
     config::{atomic_write, private_dir},
     hooks::Frontend,
     queue, trace_query,
@@ -99,7 +102,7 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
 
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= 3 {
+    if version >= 4 {
         return Ok(());
     }
     let transaction =
@@ -113,7 +116,21 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     }
     if version < 3 {
         trace_query::prepare(&transaction)?;
-        transaction.pragma_update(None, "user_version", 3)?;
+    }
+    if version < 4 {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS codex_terminal_sources (
+                event_id TEXT NOT NULL REFERENCES events(id),
+                source TEXT NOT NULL,
+                PRIMARY KEY(event_id, source)
+            ) WITHOUT ROWID;
+            INSERT OR IGNORE INTO codex_terminal_sources
+                SELECT id, json_extract(payload, '$.source') FROM events
+                WHERE kind IN ('turn.completed', 'turn.failed', 'turn.cancelled')
+                  AND json_extract(payload, '$.source') IN ('codex-app-server', 'codex-rollout');",
+        )?;
+        trace_query::install_revision_triggers(&transaction)?;
+        transaction.pragma_update(None, "user_version", 4)?;
     }
     transaction.commit()?;
     Ok(())
@@ -136,23 +153,18 @@ pub fn capture_codex(
         hook.hook_event_name == expected,
         "unexpected Codex trace event"
     );
-    let kind = match expected {
-        "SessionStart" if hook.source.as_deref() == Some("resume") => "session.resumed",
-        "SessionStart" => "session.started",
-        "UserPromptSubmit" => "turn.input",
-        "PreModelRequest" => "model.requested",
-        "PostModelRequest" => "model.responded",
-        "PreToolUse" => "tool.started",
-        "PostToolUse" => "tool.result_observed",
-        "PermissionRequest" => "permission.requested",
-        "PreCompact" => "context.compacting",
-        "PostCompact" => "context.compacted",
-        "SubagentStart" => "subagent.started",
-        "SubagentStop" => "subagent.completed",
-        "Stop" => "turn.stop_observed",
-        "Interrupt" => "turn.interrupt_observed",
-        _ => anyhow::bail!("unregistered Codex trace event"),
-    };
+    let kind =
+        hook_action(expected, hook.source.as_deref()).context("unregistered Codex trace event")?;
+    let policy = Policy::load(home)?;
+    let client = frontend.as_ref().map(Frontend::id).unwrap_or("codex");
+    let capture = policy.decision(client, Source::Hook, kind).capture;
+    let reconcile = matches!(kind, "turn.stop_observed" | "turn.interrupt_observed")
+        && frontend.is_some()
+        && hook.transcript_path.is_some()
+        && codex_rollout::allows(&policy, client);
+    if !capture && !reconcile {
+        return Ok(());
+    }
     let event = TraceEvent {
         schema_version: 1,
         id: Uuid::new_v4(),
@@ -173,8 +185,12 @@ pub fn capture_codex(
     };
     let mut db = writable(home)?;
     let transaction = db.transaction()?;
-    insert(&transaction, &event)?;
-    codex_rollout::schedule(&transaction, &event, hook.transcript_path)?;
+    if capture {
+        insert(&transaction, &event)?;
+    }
+    if reconcile {
+        codex_rollout::schedule(&transaction, &event, hook.transcript_path)?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -222,32 +238,61 @@ pub fn record_codex_terminal(home: &Home, frontend: Frontend, input: impl Read) 
     let transaction = db.transaction()?;
     store_terminal(
         &transaction,
-        frontend,
-        &session,
-        &turn_id,
-        status,
-        "codex-app-server",
-        &notification.method,
+        &Policy::load(home)?,
+        TerminalObservation {
+            frontend,
+            session: &session,
+            turn_id: &turn_id,
+            status,
+            source: TerminalSource::AppServer,
+            native: &notification.method,
+        },
     )?;
     transaction.commit()?;
     Ok(())
 }
 
+pub(crate) enum TerminalSource {
+    AppServer,
+    Rollout,
+}
+
+pub(crate) struct TerminalObservation<'a> {
+    pub frontend: Frontend,
+    pub session: &'a str,
+    pub turn_id: &'a str,
+    pub status: &'a str,
+    pub source: TerminalSource,
+    pub native: &'a str,
+}
+
 pub(crate) fn store_terminal(
     db: &Connection,
-    frontend: Frontend,
-    session: &str,
-    turn_id: &str,
-    status: &str,
-    source: &str,
-    native: &str,
+    policy: &Policy,
+    observation: TerminalObservation<'_>,
 ) -> Result<()> {
+    let TerminalObservation {
+        frontend,
+        session,
+        turn_id,
+        status,
+        source,
+        native,
+    } = observation;
+    let (mode, source) = match source {
+        TerminalSource::AppServer => (Source::AppServer, "codex-app-server"),
+        TerminalSource::Rollout => (Source::Rollout, "codex-rollout"),
+    };
     let kind = match status {
         "completed" => "turn.completed",
         "failed" => "turn.failed",
         "interrupted" => "turn.cancelled",
         _ => anyhow::bail!("unknown Codex terminal status"),
     };
+    let decision = policy.decision(frontend.id(), mode, kind);
+    if !decision.capture {
+        return Ok(());
+    }
     let key = serde_json::to_vec(&("ainotify:codex-terminal", session, turn_id))?;
     let event = TraceEvent {
         schema_version: 1,
@@ -267,10 +312,19 @@ pub(crate) fn store_terminal(
         agent_type: None,
         status: Some(status.to_owned()),
     };
-    if insert(db, &event)? && event.kind == "turn.completed" {
+    insert(db, &event)?;
+    let id = event.id.to_string();
+    let new_source = db.execute(
+        "INSERT INTO codex_terminal_sources (event_id, source) VALUES (?1, ?2)
+         ON CONFLICT(event_id, source) DO NOTHING",
+        params![id, source],
+    )? == 1;
+    if new_source && decision.notify {
         db.execute(
-            "INSERT INTO confirmed_turn_outbox (event_id) VALUES (?1)",
-            [event.id.to_string()],
+            "INSERT INTO confirmed_turn_outbox (event_id)
+             SELECT id FROM events WHERE id = ?1 AND kind = 'turn.completed'
+             ON CONFLICT(event_id) DO NOTHING",
+            [id],
         )?;
     }
     Ok(())
@@ -293,7 +347,10 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
         return Ok(());
     }
     let mut db = writable(home)?;
-    if codex_rollout::resolve(&mut db).is_err() {
+    if Policy::load(home)
+        .and_then(|policy| codex_rollout::resolve(&mut db, &policy))
+        .is_err()
+    {
         eprintln!("AINotify trace: local Codex terminal observations remain pending");
     }
     let events = {
@@ -364,6 +421,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn applies_source_and_action_rules_and_keeps_hybrid_terminal_delivery_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        let cli = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        let desktop = Frontend::new("codex-desktop".into(), "Codex Desktop".into()).unwrap();
+        prepare(&home).unwrap();
+        let edit = serde_json::from_value(serde_json::json!({"revision": 0, "rules": [
+            {"key":{"client":"codex-cli","source":"hook","action":"tool.started"}, "decision":{"capture":false,"notify":false}},
+            {"key":{"client":"codex-cli","source":"app_server","action":"turn.completed"}, "decision":{"capture":true,"notify":false}}
+        ]})).unwrap();
+        crate::capture_policy::apply(&home, edit).unwrap();
+        let hook = br#"{"hook_event_name":"PreToolUse","session_id":"session","turn_id":"t0","tool_name":"Read"}"#;
+        capture_codex(&home, Some(cli.clone()), "PreToolUse", hook.as_slice()).unwrap();
+        assert!(recent(&home, None, 10).unwrap().is_empty());
+        capture_codex(&home, Some(desktop), "PreToolUse", hook.as_slice()).unwrap();
+        let terminal = br#"{"method":"turn/completed","params":{"threadId":"session","turn":{"id":"t0","status":"completed"}}}"#;
+        record_codex_terminal(&home, cli.clone(), terminal.as_slice()).unwrap();
+        let mut db = writable(&home).unwrap();
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count("events"), 2);
+        assert_eq!(count("confirmed_turn_outbox"), 0);
+        let policy = Policy::load(&home).unwrap();
+        let tx = db.transaction().unwrap();
+        for _ in 0..2 {
+            store_terminal(
+                &tx,
+                &policy,
+                TerminalObservation {
+                    frontend: cli.clone(),
+                    session: "session",
+                    turn_id: "t0",
+                    status: "completed",
+                    source: TerminalSource::Rollout,
+                    native: "task_complete",
+                },
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count("events"), 2);
+        assert_eq!(count("codex_terminal_sources"), 2);
+        assert_eq!(count("confirmed_turn_outbox"), 1);
+        crate::capture_policy::rollback(&home, 1).unwrap();
+        capture_codex(&home, Some(cli.clone()), "PreToolUse", hook.as_slice()).unwrap();
+        record_codex_terminal(&home, cli, terminal.as_slice()).unwrap();
+        assert_eq!(count("events"), 3);
+        assert_eq!(count("confirmed_turn_outbox"), 1);
+    }
+
+    #[test]
     fn migrates_the_locked_v1_store_without_discarding_events_or_the_outbox() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_owned());
@@ -374,14 +492,20 @@ mod tests {
             let db = Connection::open(path).unwrap();
             db.execute_batch(INITIAL_SCHEMA).unwrap();
             db.pragma_update(None, "user_version", 1).unwrap();
-            store_terminal(
-                &db,
-                frontend.clone(),
-                "existing",
-                "prior",
-                "completed",
-                "fixture",
-                "turn/completed",
+            let id = Uuid::new_v4();
+            let body = serde_json::json!({
+                "schema_version": 1, "id": id, "session_id": "existing", "turn_id": "prior",
+                "kind": "turn.completed", "tool": "codex", "frontend": frontend,
+                "observed_at_ms": 1, "source": "codex-app-server", "native_event": "turn/completed"
+            });
+            db.execute(
+                "INSERT INTO events (id, session_id, payload) VALUES (?1, 'existing', ?2)",
+                params![id.to_string(), body.to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO confirmed_turn_outbox (event_id) VALUES (?1)",
+                [id.to_string()],
             )
             .unwrap();
         }
@@ -396,7 +520,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema, 3);
+        assert_eq!(schema, 4);
         assert_eq!(outstanding, 1);
         assert_eq!(
             recent(&home, Some("existing"), 1).unwrap()[0]

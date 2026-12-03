@@ -1,0 +1,396 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Hook,
+    AppServer,
+    Rollout,
+    Plugin,
+    Acp,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Key {
+    pub client: String,
+    pub source: Source,
+    pub action: String,
+}
+
+#[derive(Serialize)]
+pub struct Client {
+    pub id: &'static str,
+    pub name: &'static str,
+}
+
+pub const CLIENTS: &[Client] = &[
+    Client {
+        id: "codex-desktop",
+        name: "Codex Desktop",
+    },
+    Client {
+        id: "codex-cli",
+        name: "Codex CLI",
+    },
+    Client {
+        id: "codex",
+        name: "Codex",
+    },
+    Client {
+        id: "opencode-desktop",
+        name: "OpenCode Desktop",
+    },
+    Client {
+        id: "opencode-cli",
+        name: "OpenCode CLI",
+    },
+    Client {
+        id: "grok-desktop",
+        name: "Grok Build Desktop",
+    },
+    Client {
+        id: "cursor-cli",
+        name: "Cursor-compatible CLI",
+    },
+    Client {
+        id: "grok-terminal",
+        name: "Grok Build Terminal",
+    },
+    Client {
+        id: "agy-cli",
+        name: "Antigravity CLI",
+    },
+    Client {
+        id: "copilot-cli",
+        name: "GitHub Copilot CLI",
+    },
+];
+
+#[derive(Clone, Copy)]
+pub(crate) struct Hook {
+    pub native: &'static str,
+    pub title: &'static str,
+    pub action: &'static str,
+    pub zh: &'static str,
+}
+
+pub(crate) const CODEX_HOOKS: &[Hook] = &[
+    Hook {
+        native: "SessionStart",
+        title: "Session start",
+        action: "session.started",
+        zh: "会话开始",
+    },
+    Hook {
+        native: "UserPromptSubmit",
+        title: "Prompt submitted",
+        action: "turn.input",
+        zh: "提交输入",
+    },
+    Hook {
+        native: "PreModelRequest",
+        title: "Model request",
+        action: "model.requested",
+        zh: "模型请求开始",
+    },
+    Hook {
+        native: "PostModelRequest",
+        title: "Model result",
+        action: "model.responded",
+        zh: "收到模型结果",
+    },
+    Hook {
+        native: "PreToolUse",
+        title: "Tool start",
+        action: "tool.started",
+        zh: "工具开始",
+    },
+    Hook {
+        native: "PostToolUse",
+        title: "Tool result",
+        action: "tool.result_observed",
+        zh: "观察到工具结果",
+    },
+    Hook {
+        native: "PermissionRequest",
+        title: "Permission requested",
+        action: "permission.requested",
+        zh: "请求审批",
+    },
+    Hook {
+        native: "PreCompact",
+        title: "Context compaction start",
+        action: "context.compacting",
+        zh: "开始压缩上下文",
+    },
+    Hook {
+        native: "PostCompact",
+        title: "Context compaction result",
+        action: "context.compacted",
+        zh: "结束压缩上下文",
+    },
+    Hook {
+        native: "SubagentStart",
+        title: "Subagent start",
+        action: "subagent.started",
+        zh: "子代理开始",
+    },
+    Hook {
+        native: "SubagentStop",
+        title: "Subagent stop",
+        action: "subagent.completed",
+        zh: "子代理结束",
+    },
+    Hook {
+        native: "Interrupt",
+        title: "Interrupt observed",
+        action: "turn.interrupt_observed",
+        zh: "观察到中断",
+    },
+    Hook {
+        native: "Stop",
+        title: "Stop observed",
+        action: "turn.stop_observed",
+        zh: "观察到停止",
+    },
+];
+
+pub(crate) fn hook_action(native: &str, context: Option<&str>) -> Option<&'static str> {
+    if native == "SessionStart" && context == Some("resume") {
+        return Some("session.resumed");
+    }
+    CODEX_HOOKS
+        .iter()
+        .find(|item| item.native == native)
+        .map(|item| item.action)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    RuntimeInventory,
+    LocalReplay,
+    AdapterImplemented,
+    ProtocolReference,
+    RequiresSynchronousHook,
+}
+
+#[derive(Serialize)]
+pub struct Capability {
+    pub key: Key,
+    pub native: &'static str,
+    pub zh: &'static str,
+    pub en: &'static str,
+    pub condition_zh: &'static str,
+    pub condition_en: &'static str,
+    pub evidence: Evidence,
+    pub editable: bool,
+    pub notify: bool,
+}
+
+type Labels = (&'static str, &'static str);
+type Terminal = (&'static str, &'static str, Labels, Labels, Labels);
+const TERMINALS: &[Terminal] = &[
+    (
+        "turn.completed",
+        "task_complete",
+        ("轮次完成", "Turn completed"),
+        ("status = completed", "status = completed"),
+        ("对应轮次的完成记录", "Completion record for the same turn"),
+    ),
+    (
+        "turn.failed",
+        "task_complete / turn_aborted",
+        ("轮次失败", "Turn failed"),
+        (
+            "status = failed 或带 error",
+            "status = failed or an error is present",
+        ),
+        ("对应轮次且带 error", "An error linked to the same turn"),
+    ),
+    (
+        "turn.cancelled",
+        "turn_aborted",
+        ("轮次取消", "Turn interrupted"),
+        ("status = interrupted", "status = interrupted"),
+        (
+            "对应轮次的中断记录",
+            "Interruption record for the same turn",
+        ),
+    ),
+];
+
+fn row(
+    client: &str,
+    source: Source,
+    action: &str,
+    native: &'static str,
+    name: Labels,
+    when: Labels,
+    evidence: Evidence,
+) -> Capability {
+    let editable = matches!(evidence, Evidence::RuntimeInventory | Evidence::LocalReplay);
+    Capability {
+        key: Key {
+            client: client.into(),
+            source,
+            action: action.into(),
+        },
+        native,
+        zh: name.0,
+        en: name.1,
+        condition_zh: when.0,
+        condition_en: when.1,
+        evidence,
+        editable,
+        notify: editable && source != Source::Hook && action == "turn.completed",
+    }
+}
+
+pub fn catalog() -> Vec<Capability> {
+    use Evidence::*;
+    use Source::*;
+    let mut result = Vec::new();
+    for client in ["codex-desktop", "codex-cli", "codex"] {
+        for hook in CODEX_HOOKS {
+            let condition = match hook.native {
+                "SessionStart" => ("source 不是 resume", "source is not resume"),
+                "Stop" => (
+                    "待确认终态，宿主可能继续运行",
+                    "Pending terminal confirmation; the host may continue",
+                ),
+                "Interrupt" => ("只记录中断信号", "Records observation of an interrupt"),
+                _ => ("由 Codex 原生事件触发", "Triggered by Codex lifecycle"),
+            };
+            result.push(row(
+                client,
+                Hook,
+                hook.action,
+                hook.native,
+                (hook.zh, hook.title),
+                condition,
+                RuntimeInventory,
+            ));
+        }
+        result.push(row(
+            client,
+            Hook,
+            "session.resumed",
+            "SessionStart",
+            ("恢复会话", "Session resumed"),
+            ("source = resume", "source = resume"),
+            RuntimeInventory,
+        ));
+        result.push(row(
+            client,
+            Hook,
+            "session.ended",
+            "SessionEnd",
+            ("会话结束", "Session ended"),
+            ("严格后台模式下跳过", "Skipped in background-only mode"),
+            RequiresSynchronousHook,
+        ));
+        if client != "codex" {
+            for &(action, native, name, status, log) in TERMINALS {
+                result.push(row(
+                    client,
+                    AppServer,
+                    action,
+                    "turn/completed",
+                    name,
+                    status,
+                    LocalReplay,
+                ));
+                result.push(row(client, Rollout, action, native, name, log, LocalReplay));
+            }
+        }
+    }
+    for client in ["opencode-desktop", "opencode-cli"] {
+        result.push(row(
+            client,
+            Plugin,
+            "turn.completed",
+            "session.execution.succeeded",
+            ("轮次完成", "Turn completed"),
+            ("现有插件投递", "Existing plugin delivery"),
+            AdapterImplemented,
+        ));
+    }
+    for (client, native) in [
+        ("grok-desktop", "stop"),
+        ("cursor-cli", "stop"),
+        ("grok-terminal", "Stop"),
+        ("agy-cli", "Stop"),
+        ("copilot-cli", "agentStop"),
+    ] {
+        result.push(row(
+            client,
+            Hook,
+            "turn.completed",
+            native,
+            ("轮次完成", "Turn completed"),
+            ("独立完成通知适配器", "Separate completion adapter"),
+            AdapterImplemented,
+        ));
+    }
+    for client in ["opencode-cli", "agy-cli", "copilot-cli"] {
+        for (action, native, labels, condition) in [
+            (
+                "session.started",
+                "session/new",
+                ("创建会话", "Session created"),
+                ("成功响应", "Successful response"),
+            ),
+            (
+                "session.resumed",
+                "session/load",
+                ("恢复会话", "Session resumed"),
+                ("需协商 loadSession", "Requires loadSession"),
+            ),
+            (
+                "turn.input",
+                "session/prompt",
+                ("提交输入", "Prompt submitted"),
+                ("请求", "Request"),
+            ),
+            (
+                "turn.completed",
+                "session/prompt",
+                ("轮次完成", "Turn completed"),
+                (
+                    "响应 stopReason = end_turn",
+                    "Response stopReason = end_turn",
+                ),
+            ),
+            (
+                "tool.started",
+                "session/update · tool_call",
+                ("工具开始", "Tool started"),
+                ("状态 in_progress", "Status in_progress"),
+            ),
+            (
+                "tool.completed",
+                "session/update · tool_call_update",
+                ("工具完成", "Tool completed"),
+                ("状态 completed", "Status completed"),
+            ),
+            (
+                "permission.requested",
+                "session/request_permission",
+                ("请求审批", "Permission requested"),
+                ("由会话宿主处理", "Handled by the session host"),
+            ),
+        ] {
+            result.push(row(
+                client,
+                Acp,
+                action,
+                native,
+                labels,
+                condition,
+                ProtocolReference,
+            ));
+        }
+    }
+    result
+}

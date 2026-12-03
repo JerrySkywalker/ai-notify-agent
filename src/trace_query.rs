@@ -39,7 +39,14 @@ pub(crate) fn prepare(db: &Connection) -> Result<()> {
           SELECT client_id, session_id,
             coalesce(json_extract(payload, '$.frontend.label'), json_extract(payload, '$.tool')),
             min(seen_at), max(seen_at), max(seq)
-          FROM events GROUP BY client_id, session_id;
+          FROM events GROUP BY client_id, session_id;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn install_revision_triggers(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS trace_session_insert;
         CREATE TRIGGER trace_session_insert AFTER INSERT ON events BEGIN
           INSERT INTO trace_sessions VALUES(
             new.client_id, new.session_id,
@@ -49,7 +56,11 @@ pub(crate) fn prepare(db: &Connection) -> Result<()> {
             label = excluded.label,
             first_at = min(trace_sessions.first_at, excluded.first_at),
             last_at = max(trace_sessions.last_at, excluded.last_at),
-            revision = max(trace_sessions.revision, excluded.revision);
+            revision = trace_sessions.revision + 1;
+        END;
+        CREATE TRIGGER trace_confirmation_insert AFTER INSERT ON codex_terminal_sources BEGIN
+            UPDATE trace_sessions SET revision = revision + 1 WHERE (client_id, session_id) =
+                (SELECT client_id, session_id FROM events WHERE id = new.event_id);
         END;",
     )?;
     Ok(())
@@ -63,7 +74,7 @@ fn connection(home: &Home) -> Result<Option<Connection>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let db = Connection::open_with_flags(&path, flags)?;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 3 {
+    if version < 4 {
         let migration = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         migration.busy_timeout(Duration::from_millis(500))?;
         trace::ensure_schema(&migration)?;
@@ -188,6 +199,7 @@ pub struct Entry {
     #[serde(flatten)]
     event: TraceEvent,
     started_at: Option<i64>,
+    confirmation_sources: Vec<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -299,6 +311,8 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         },
     )?;
     let mut rows = Vec::new();
+    let mut sources = db
+        .prepare("SELECT source FROM codex_terminal_sources WHERE event_id = ?1 ORDER BY source")?;
     let mut older = None;
     let mut has_older = false;
     for (index, row) in raw.enumerate() {
@@ -309,7 +323,20 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         }
         let event: TraceEvent = serde_json::from_str(&value)?;
         let started_at = span_start(&db, &query.scope, &event)?;
-        rows.push(Entry { event, started_at });
+        let confirmation_sources = if matches!(
+            event.kind.as_str(),
+            "turn.completed" | "turn.failed" | "turn.cancelled"
+        ) {
+            let rows = sources.query_map([event.id.to_string()], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        rows.push(Entry {
+            event,
+            started_at,
+            confirmation_sources,
+        });
         older = Some(cursor);
     }
     if !has_older {

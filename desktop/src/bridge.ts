@@ -40,6 +40,7 @@ export type TraceEvent = {
   agent_type: string | null
   status: string | null
   started_at: number | null
+  confirmation_sources: string[]
 }
 export type TraceScope = { client_id: string; session_id: string }
 export type TraceClient = { id: string; label: string }
@@ -53,7 +54,22 @@ export type TraceRequest = {
   scope: TraceScope; minutes: number; end: number | null; group: string;
   older: TraceCursor | null; known_revision: number | null
 }
-export type LifecycleBinding = { event: string; title: string; installed: boolean; background: boolean }
+export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'plugin' | 'acp'
+export type CaptureKey = { client: string; source: CaptureSource; action: string }
+export type CaptureDecision = { capture: boolean; notify: boolean }
+export type CaptureRule = { key: CaptureKey; decision: CaptureDecision }
+export type CaptureChange = { key: CaptureKey; before: CaptureDecision; after: CaptureDecision }
+export type CaptureState = { revision: number; rules: CaptureRule[]; can_rollback: boolean }
+export type Capability = {
+  key: CaptureKey; native: string; zh: string; en: string
+  condition_zh: string; condition_en: string
+  evidence: 'runtime_inventory' | 'local_replay' | 'adapter_implemented' | 'protocol_reference' | 'requires_synchronous_hook'
+  editable: boolean; notify: boolean
+}
+export type CaptureConfiguration = {
+  state: CaptureState; clients: { id: string; name: string }[]; capabilities: Capability[]
+}
+type CaptureEdit = { revision: number; rules: CaptureRule[] }
 type WriterCheck = { device_id: string; checked_at_ms: number }
 
 export const native = isTauri()
@@ -88,8 +104,10 @@ export const bridge = {
     if (native) return invoke('open_trace')
     window.open('?trace', 'ainotify-trace', 'width=1040,height=650')
   },
-  codexLifecycleStatus: async (): Promise<LifecycleBinding[]> =>
-    native ? invoke('codex_lifecycle_status') : [],
+  captureConfiguration: (): Promise<CaptureConfiguration> => invoke('capture_configuration'),
+  capturePreview: (edit: CaptureEdit): Promise<CaptureChange[]> => invoke('capture_preview', { edit }),
+  captureApply: (edit: CaptureEdit): Promise<CaptureState> => invoke('capture_apply', { edit }),
+  captureRollback: (revision: number): Promise<CaptureState> => invoke('capture_rollback', { revision }),
   hookStatus: async (): Promise<HookStatus[]> => native ? invoke('hook_status') : structuredClone(mockHooks),
   changeHook: async (key: string, action: 'install' | 'remove'): Promise<void> => {
     if (native) return invoke('change_hook', { key, action })

@@ -10,9 +10,11 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
+    capture_catalog::Source,
+    capture_policy::Policy,
     hooks::Frontend,
     queue,
-    trace::{self, TraceEvent},
+    trace::{self, TerminalObservation, TerminalSource, TraceEvent},
 };
 
 const TAIL_BYTES: u64 = 512 * 1024;
@@ -76,12 +78,6 @@ pub(crate) fn schedule(
     event: &TraceEvent,
     transcript: Option<String>,
 ) -> Result<()> {
-    if !matches!(
-        event.kind.as_str(),
-        "turn.stop_observed" | "turn.interrupt_observed"
-    ) {
-        return Ok(());
-    }
     let (Some(frontend), Some(turn), Some(path)) = (&event.frontend, &event.turn_id, transcript)
     else {
         return Ok(());
@@ -205,7 +201,13 @@ struct Candidate {
     root: PathBuf,
 }
 
-pub(crate) fn resolve(db: &mut Connection) -> Result<()> {
+pub(crate) fn allows(policy: &Policy, frontend: &str) -> bool {
+    ["turn.completed", "turn.failed", "turn.cancelled"]
+        .into_iter()
+        .any(|action| policy.decision(frontend, Source::Rollout, action).capture)
+}
+
+pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
     let now = queue::now();
     db.execute(
         "DELETE FROM codex_rollout_candidates WHERE expires_at_ms <= ?1",
@@ -232,6 +234,13 @@ pub(crate) fn resolve(db: &mut Connection) -> Result<()> {
     };
     for candidate in candidates {
         let identity = params![candidate.frontend_id, candidate.session, candidate.turn];
+        if !allows(policy, &candidate.frontend_id) {
+            db.execute(
+                "DELETE FROM codex_rollout_candidates WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
+                identity,
+            )?;
+            continue;
+        }
         let Some((native, status)) = read_terminal(
             &candidate.root,
             &candidate.path,
@@ -267,12 +276,15 @@ pub(crate) fn resolve(db: &mut Connection) -> Result<()> {
             let frontend: Frontend = serde_json::from_str(&candidate.source)?;
             trace::store_terminal(
                 &transaction,
-                frontend,
-                &candidate.session,
-                &candidate.turn,
-                status,
-                "codex-rollout",
-                native,
+                policy,
+                TerminalObservation {
+                    frontend,
+                    session: &candidate.session,
+                    turn_id: &candidate.turn,
+                    status,
+                    source: TerminalSource::Rollout,
+                    native,
+                },
             )?;
         }
         transaction.execute(

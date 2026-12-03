@@ -90,10 +90,11 @@ nav button[aria-current='page'] { color: var(--accent); background: var(--accent
 .sidebar-footer .dot { color: var(--success); margin-top: 5px; }
 .sidebar-footer .dot.warn { color: var(--warning); }
 main { grid-row: 2; min-width: 0; overflow: auto; padding: 19px clamp(18px, 3.2vw, 38px) 32px; scrollbar-gutter: stable; }
-main.trace-page { display: flex; flex-direction: column; min-height: 0; padding: 8px clamp(8px, 1.5vw, 18px); }
-.trace-page .heading { margin-bottom: 6px; }
-.trace-page .heading h1 { font-size: 21px; }
-.trace-page .heading p { display: none; }
+main:is(.trace-page, .sources-page) { display: flex; flex-direction: column; min-height: 0; padding: 8px clamp(8px, 1.5vw, 18px); }
+.hook-heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+:is(.trace-page, .sources-page) .heading { margin-bottom: 6px; }
+:is(.trace-page, .sources-page) .heading h1 { font-size: 21px; }
+:is(.trace-page, .sources-page) .heading p { display: none; }
 .heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; margin: 0 0 24px; }
 .heading p { margin-top: 6px; color: var(--muted); }
 .heading button { margin-top: 6px; }

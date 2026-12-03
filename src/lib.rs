@@ -1,4 +1,6 @@
 pub mod agy;
+pub mod capture_catalog;
+pub mod capture_policy;
 pub mod codex_lifecycle;
 mod codex_rollout;
 pub mod config;
