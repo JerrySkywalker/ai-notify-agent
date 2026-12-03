@@ -8,6 +8,7 @@
   type Status = { revision: number; policy: Policy; event_bytes: number; database_bytes: number | null; wal_bytes: number | null; pending_deliveries: number; failed_deliveries: number }
   type Impact = { events: number; event_bytes: number; deliveries: number }
   type Device = { id: string; name: string; role: string; expires_at_ms: number }
+  type ManagementError = { status?: number; message?: string }
 
   const fields: { key: Limit; en: string; zh: string; min: number; max: number }[] = [
     { key: 'max_body_bytes', en: 'Maximum reply bytes', zh: '单条正文最大字节', min: 1, max: 131072 },
@@ -27,18 +28,28 @@
   let busy = $state(false)
   let message = $state('')
   let generation = 0
+  const cleanupNeeded = $derived(Boolean(impact && (impact.events > 0 || impact.deliveries > 0)))
 
   const label = (en: string, zh: string) => chinese ? zh : en
-  const size = (bytes: number | null) => bytes == null ? '—' : (bytes / 1048576).toFixed(2) + ' MiB'
+  const size = (bytes: number | null) => {
+    if (bytes == null) return '—'
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`
+    return `${(bytes / 1048576).toFixed(2)} MiB`
+  }
+
+  function clearPolicy() {
+    status = undefined
+    policy = undefined
+    impact = undefined
+  }
 
   function toggle() {
     open = !open
     if (!open) {
       generation++
       token = ''
-      status = undefined
-      policy = undefined
-      impact = undefined
+      clearPolicy()
       devices = undefined
       revoke = undefined
       busy = false
@@ -46,15 +57,36 @@
     }
   }
 
-  async function request<T>(action: Record<string, unknown>, apply: (value: T) => void) {
+  async function request<T>(action: Record<string, unknown>, accept: (value: T) => void) {
+    if (busy) return
     const current = generation
     busy = true
     message = ''
     try {
       const value = await invoke<T>('manage_relay', { relay, admin: token, action })
-      if (current === generation) apply(value)
+      if (current === generation) accept(value)
     } catch (error) {
-      if (current === generation) message = String(error)
+      if (current !== generation) return
+      const failure = error && typeof error === 'object' ? error as ManagementError : undefined
+      switch (failure?.status) {
+        case 409:
+          clearPolicy()
+          message = label('Another client changed the Relay policy. Read settings again and review a new preview.', '另一客户端已修改 Relay 策略。请重新读取设置并预览清理。')
+          break
+        case 428:
+          impact = undefined
+          message = label('The cleanup selection changed. Preview it again before applying.', '清理范围已变化。请重新预览后再应用。')
+          break
+        case 401:
+          clearPolicy()
+          devices = undefined
+          revoke = undefined
+          message = label('Relay refused the management token.', 'Relay 拒绝了管理令牌。')
+          break
+        default:
+          if (action.operation === 'save') impact = undefined
+          message = failure?.message ?? String(error)
+      }
     } finally {
       if (current === generation) busy = false
     }
@@ -69,8 +101,12 @@
   }
 
   function change(apply: boolean) {
-    if (!status || !policy) return
-    const payload = { expected_revision: status.revision, policy: { ...policy }, confirm_cleanup: apply }
+    if (busy || !status || !policy || (apply && !impact)) return
+    const payload = {
+      expected_revision: status.revision,
+      policy: { ...policy },
+      confirm_cleanup: apply && cleanupNeeded,
+    }
     if (!apply) {
       impact = undefined
       void request<Impact>({ operation: 'preview', payload }, value => { impact = value })
@@ -97,7 +133,7 @@
     {#if open}
       <label>{label('Management token', '管理令牌')}
         <input type="password" autocomplete="off" bind:value={token} disabled={busy}
-          oninput={() => { status = undefined; policy = undefined; impact = undefined; devices = undefined; revoke = undefined }} />
+          oninput={() => { clearPolicy(); devices = undefined; revoke = undefined }} />
       </label>
       <div class="form-actions">
         <button type="button" class="secondary" disabled={busy || !token.trim()} onclick={load}>{label('Read Relay settings', '读取服务器设置')}</button>
@@ -106,26 +142,30 @@
       {#if status && policy}
         <p>{label('Revision', '配置版本')} {status.revision} · SQLite {size(status.database_bytes)} · WAL {size(status.wal_bytes)}</p>
         <p>{label('Event payload', '事件数据')} {size(status.event_bytes)} · {label('Pending / failed push', '推送待发／失败')} {status.pending_deliveries} / {status.failed_deliveries}</p>
-        <label>{label('Reply storage', '保存正文')}
-          <select bind:value={policy.body_mode} disabled={busy} onchange={() => impact = undefined}>
-            <option value="full">{label('Full reply', '全文')}</option>
-            <option value="summary">{label('240-character summary', '240 字符摘要')}</option>
-            <option value="metadata">{label('Metadata', '仅元数据')}</option>
-          </select>
-        </label>
-        {#each fields as field}
-          <label>{label(field.en, field.zh)}
-            <input type="number" min={field.min} max={field.max} step="1" placeholder={label('No configured limit', '未设上限')}
-              bind:value={policy[field.key]} disabled={busy} oninput={() => impact = undefined} />
+        <div class="policy-fields">
+          <label>{label('Reply storage', '保存正文')}
+            <select aria-label={label('Reply storage', '保存正文')} bind:value={policy.body_mode} disabled={busy} onchange={() => impact = undefined}>
+              <option value="full">{label('Full reply', '全文')}</option>
+              <option value="summary">{label('240-character summary', '240 字符摘要')}</option>
+              <option value="metadata">{label('Metadata', '仅元数据')}</option>
+            </select>
           </label>
-        {/each}
+          {#each fields as field}
+            <label>{label(field.en, field.zh)}
+              <input type="number" min={field.min} max={field.max} step="1" placeholder={label('No configured limit', '未设上限')}
+                bind:value={policy[field.key]} disabled={busy} oninput={() => impact = undefined} />
+            </label>
+          {/each}
+        </div>
         <div class="form-actions">
           <button type="button" class="secondary" disabled={busy} onclick={() => change(false)}>{label('Preview cleanup', '预览清理')}</button>
         </div>
         {#if impact}
           <p>{label('Events / push records selected for deletion', '将清理的事件／推送记录')} {impact.events} / {impact.deliveries} · {size(impact.event_bytes)}</p>
           <div class="form-actions">
-            <button type="button" class="primary" disabled={busy} onclick={() => change(true)}>{label('Apply policy and authorize cleanup', '应用策略并确认清理')}</button>
+            <button type="button" class="primary" disabled={busy} onclick={() => change(true)}>
+              {cleanupNeeded ? label('Apply policy and authorize cleanup', '应用策略并确认清理') : label('Apply policy', '应用策略')}
+            </button>
           </div>
         {/if}
       {/if}
@@ -150,3 +190,11 @@
     {/if}
   </div>
 </section>
+
+<style>
+  .policy-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    gap: 12px 16px;
+  }
+</style>

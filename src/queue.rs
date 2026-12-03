@@ -773,6 +773,17 @@ pub fn create_phone_invitation(
 
 pub type RelayManagementPayload = serde_json::Value;
 
+#[derive(Debug)]
+pub struct RelayManagementHttpError(pub u16);
+
+impl std::fmt::Display for RelayManagementHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Relay management HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for RelayManagementHttpError {}
+
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum RelayManagement {
@@ -817,13 +828,7 @@ pub fn manage_relay(
             .send_empty(),
     };
     let mut response = response.map_err(|error| match error {
-        ureq::Error::StatusCode(409) => {
-            anyhow::anyhow!("Relay settings changed. Reload before applying.")
-        }
-        ureq::Error::StatusCode(428) => {
-            anyhow::anyhow!("Cleanup impact changed. Preview before applying.")
-        }
-        ureq::Error::StatusCode(status) => anyhow::anyhow!("Relay management HTTP {status}"),
+        ureq::Error::StatusCode(status) => RelayManagementHttpError(status).into(),
         _ => anyhow::anyhow!("Relay management endpoint is unreachable"),
     })?;
     Ok(response

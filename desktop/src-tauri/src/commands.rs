@@ -261,6 +261,7 @@ pub async fn capture_rollback(
 #[tauri::command]
 pub async fn create_phone_invitation(
     collector: State<'_, Collector>,
+    relay: String,
     admin: String,
     inbox: bool,
 ) -> Reply<queue::EnrollmentInvitation> {
@@ -268,6 +269,7 @@ pub async fn create_phone_invitation(
     reply(
         tauri::async_runtime::spawn_blocking(move || {
             let config = Config::load(&home)?.context("save the Relay connection first")?;
+            anyhow::ensure!(config.relay == relay, "the saved Relay address changed");
             queue::create_phone_invitation(&config, admin.trim(), inbox)
         })
         .await
@@ -286,18 +288,28 @@ pub async fn manage_relay(
     relay: String,
     admin: String,
     action: queue::RelayManagement,
-) -> Reply<queue::RelayManagementPayload> {
+) -> std::result::Result<queue::RelayManagementPayload, RelayManagementError> {
     let home = collector.home.clone();
-    reply(
-        tauri::async_runtime::spawn_blocking(move || {
-            let config = Config::load(&home)?.context("save the Relay connection first")?;
-            anyhow::ensure!(config.relay == relay, "the saved Relay address changed");
-            queue::manage_relay(&config, admin.trim(), action)
-        })
-        .await
-        .context("could not start the Relay request")
-        .and_then(|result| result),
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = Config::load(&home)?.context("save the Relay connection first")?;
+        anyhow::ensure!(config.relay == relay, "the saved Relay address changed");
+        queue::manage_relay(&config, admin.trim(), action)
+    })
+    .await
+    .context("could not start the Relay request")
+    .and_then(|result| result)
+    .map_err(|error| RelayManagementError {
+        status: error
+            .downcast_ref::<queue::RelayManagementHttpError>()
+            .map(|error| error.0),
+        message: format!("{error:#}"),
+    })
+}
+
+#[derive(Serialize)]
+pub struct RelayManagementError {
+    status: Option<u16>,
+    message: String,
 }
 
 #[tauri::command]

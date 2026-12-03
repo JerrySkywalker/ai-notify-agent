@@ -85,6 +85,7 @@
     refreshing = true
     try {
       const snapshot = await bridge.snapshot()
+      if (data?.connection?.relay !== snapshot.connection?.relay) setInviteExpanded(false)
       data = snapshot
       loadError = ''
       if (booting || tray || detachedTrace) appearance = snapshot.appearance
@@ -168,7 +169,7 @@
     clearInvitation()
     enrollAdmin = ''
     try {
-      const issued = await bridge.createPhoneInvitation(admin, grantInbox)
+      const issued = await bridge.createPhoneInvitation(saved.relay, admin, grantInbox)
       if (request !== inviteRequest) return
       const code = 'ainotify-enroll:v1?' + new URLSearchParams({ relay: saved.relay, code: issued.code }).toString()
       const image = await toDataURL(code, { width: 256, margin: 4, errorCorrectionLevel: 'M' })
@@ -202,6 +203,7 @@
     verification = undefined
     try {
       const saved = await bridge.saveConnection({ device_name: name, relay: url, include_message: forward, summary_only: forward && summaryOnly, token })
+      setInviteExpanded(false)
       name = saved.device_name
       url = saved.relay
       token = ''

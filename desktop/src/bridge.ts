@@ -142,8 +142,8 @@ export const bridge = {
     return mock.connection
   },
   checkConnection: async (): Promise<WriterCheck> => native ? invoke('check_connection') : { device_id: 'preview-device', checked_at_ms: Date.now() },
-  createPhoneInvitation: (admin: string, inbox: boolean): Promise<{ code: string; expires_at_ms: number }> =>
-    invoke('create_phone_invitation', { admin, inbox }),
+  createPhoneInvitation: (relay: string, admin: string, inbox: boolean): Promise<{ code: string; expires_at_ms: number }> =>
+    invoke('create_phone_invitation', { relay, admin, inbox }),
   saveAppearance: async (appearance: Appearance): Promise<void> => {
     if (native) return invoke('save_appearance', { appearance })
     mock.appearance = { ...appearance }
