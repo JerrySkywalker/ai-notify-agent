@@ -66,6 +66,8 @@ pub struct TraceEvent {
     pub native_event: String,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend_basis: Option<String>,
     pub observed_at_ms: i64,
     pub session_id: String,
     pub turn_id: Option<String>,
@@ -156,6 +158,29 @@ pub fn capture_codex(
     let kind =
         hook_action(expected, hook.source.as_deref()).context("unregistered Codex trace event")?;
     let policy = Policy::load(home)?;
+    let session_id = field(Some(hook.session_id), 512).context("missing Codex session identity")?;
+    let mut db = writable(home)?;
+    let binding = frontend
+        .as_ref()
+        .map(Frontend::id)
+        .unwrap_or("codex")
+        .to_owned();
+    let (frontend, basis) = if frontend.is_some() && binding == "codex" {
+        let attributed = hook
+            .transcript_path
+            .as_deref()
+            .filter(|path| path.len() <= 4096)
+            .and_then(|path| codex_rollout::shared_origin(&db, Path::new(path), &session_id));
+        let basis = if attributed.is_some() {
+            "session_origin"
+        } else {
+            "shared_unresolved"
+        };
+        (attributed.or(frontend), Some(basis.to_owned()))
+    } else {
+        let basis = frontend.as_ref().map(|_| "explicit_binding".to_owned());
+        (frontend, basis)
+    };
     let client = frontend.as_ref().map(Frontend::id).unwrap_or("codex");
     let capture = policy.decision(client, Source::Hook, kind).capture;
     let reconcile = matches!(kind, "turn.stop_observed" | "turn.interrupt_observed")
@@ -173,8 +198,9 @@ pub fn capture_codex(
         kind: kind.to_owned(),
         native_event: hook.hook_event_name,
         source: Some("codex-hook".to_owned()),
+        frontend_basis: basis,
         observed_at_ms: queue::now(),
-        session_id: field(Some(hook.session_id), 512).context("missing Codex session identity")?,
+        session_id,
         turn_id: field(hook.turn_id, 512),
         model: field(hook.model, 128),
         tool_name: field(hook.tool_name, 128),
@@ -183,13 +209,12 @@ pub fn capture_codex(
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
     };
-    let mut db = writable(home)?;
     let transaction = db.transaction()?;
     if capture {
         insert(&transaction, &event)?;
     }
     if reconcile {
-        codex_rollout::schedule(&transaction, &event, hook.transcript_path)?;
+        codex_rollout::schedule(&transaction, &binding, &event, hook.transcript_path)?;
     }
     transaction.commit()?;
     Ok(())
@@ -302,6 +327,7 @@ pub(crate) fn store_terminal(
         kind: kind.to_owned(),
         native_event: native.to_owned(),
         source: Some(source.to_owned()),
+        frontend_basis: None,
         observed_at_ms: queue::now(),
         session_id: session.to_owned(),
         turn_id: Some(turn_id.to_owned()),
@@ -335,6 +361,18 @@ pub fn set_codex_rollout_root(home: &Home, frontend: &Frontend, root: &Path) -> 
     codex_rollout::set_root(&writable(home)?, frontend.id(), root)
 }
 
+pub fn read_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<Option<PathBuf>> {
+    let path = store_path(home);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 2 {
+        return Ok(None);
+    }
+    codex_rollout::root(&db, frontend.id())
+}
 pub fn clear_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<()> {
     if store_path(home).is_file() {
         codex_rollout::clear_root(&mut writable(home)?, frontend.id())?;
@@ -419,6 +457,90 @@ pub fn note_capture_error(home: &Home) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_hooks_use_only_scoped_session_metadata_and_keep_unknown_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("collector"));
+        let allowed = dir.path().join("sessions");
+        std::fs::create_dir(&allowed).unwrap();
+        prepare(&home).unwrap();
+        let shared = crate::codex_lifecycle::CodexFrontend::Shared
+            .identity()
+            .unwrap();
+        let fixture = |root: &Path, originator: &str, source: &str| {
+            let key = Uuid::new_v4().to_string();
+            let path = root.join(format!("rollout-fixture-{key}.jsonl"));
+            let meta = serde_json::json!({
+                "type": "session_meta", "payload": {"id": key, "session_id": key, "originator": originator, "source": source, "cwd":"unrelated-metadata"}
+            });
+            let line = serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"one"}});
+            std::fs::write(&path, format!("{meta}\n{line}\n")).unwrap();
+            (key, path)
+        };
+        let submit = |fixture: &(String, PathBuf), event| {
+            let input = serde_json::json!({
+                "hook_event_name": event, "session_id": fixture.0, "turn_id": "one", "transcript_path": fixture.1,
+            });
+            capture_codex(
+                &home,
+                Some(shared.clone()),
+                event,
+                input.to_string().as_bytes(),
+            )
+            .unwrap();
+        };
+        let cli = fixture(&allowed, "codex_exec", "exec");
+        let desktop = fixture(&allowed, "Codex Desktop", "vscode");
+        let other = fixture(&allowed, "other-host", "cli");
+        let outside = fixture(dir.path(), "Codex Desktop", "vscode");
+        let label = |entry: &(String, PathBuf)| {
+            let mut events = recent(&home, Some(&entry.0), 20).unwrap();
+            let event = events.pop().unwrap();
+            (
+                event.frontend.unwrap().id().to_owned(),
+                event.frontend_basis.unwrap(),
+            )
+        };
+        submit(&cli, "UserPromptSubmit");
+        assert_eq!(label(&cli), ("codex".into(), "shared_unresolved".into()));
+        set_codex_rollout_root(&home, &shared, &allowed).unwrap();
+        submit(&desktop, "UserPromptSubmit");
+        assert_eq!(
+            label(&desktop),
+            ("codex-desktop".into(), "session_origin".into())
+        );
+        submit(&other, "UserPromptSubmit");
+        submit(&outside, "Stop");
+        assert_eq!(label(&other), ("codex".into(), "shared_unresolved".into()));
+        assert_eq!(
+            label(&outside),
+            ("codex".into(), "shared_unresolved".into())
+        );
+        submit(&cli, "Stop");
+        queue_confirmed_turns(&home).unwrap();
+        let rows = recent(&home, Some(&cli.0), 20).unwrap();
+        assert_eq!(rows[0].kind, "turn.completed");
+        assert_eq!(rows[0].frontend.as_ref().unwrap().id(), "codex-cli");
+        assert_eq!(rows[1].frontend_basis.as_deref(), Some("session_origin"));
+        assert!(
+            recent(&home, Some(&outside.0), 20)
+                .unwrap()
+                .iter()
+                .all(|row| row.kind != "turn.completed")
+        );
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("unrelated-metadata")
+        );
+        clear_codex_rollout_root(&home, &shared).unwrap();
+        let later = fixture(&allowed, "Codex Desktop", "vscode");
+        submit(&later, "Stop");
+        queue_confirmed_turns(&home).unwrap();
+        assert_eq!(label(&later), ("codex".into(), "shared_unresolved".into()));
+        assert_eq!(recent(&home, Some(&later.0), 20).unwrap().len(), 1);
+    }
 
     #[test]
     fn applies_source_and_action_rules_and_keeps_hybrid_terminal_delivery_exactly_once() {

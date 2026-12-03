@@ -290,8 +290,8 @@ pub fn catalog() -> Vec<Capability> {
             ("严格后台模式下跳过", "Skipped in background-only mode"),
             RequiresSynchronousHook,
         ));
-        if client != "codex" {
-            for &(action, native, name, status, log) in TERMINALS {
+        for &(action, native, name, status, log) in TERMINALS {
+            if client != "codex" {
                 result.push(row(
                     client,
                     AppServer,
@@ -301,8 +301,8 @@ pub fn catalog() -> Vec<Capability> {
                     status,
                     LocalReplay,
                 ));
-                result.push(row(client, Rollout, action, native, name, log, LocalReplay));
             }
+            result.push(row(client, Rollout, action, native, name, log, LocalReplay));
         }
     }
     for client in ["opencode-desktop", "opencode-cli"] {

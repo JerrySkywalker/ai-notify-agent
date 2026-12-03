@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Home, atomic_write};
+use crate::config::{Home, atomic_write, private_dir};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Tool {
@@ -153,6 +153,22 @@ pub enum Action {
     Status,
 }
 
+pub(crate) fn lock_codex_hooks(path: &Path) -> Result<fs::File> {
+    let parent = path
+        .parent()
+        .context("Codex hook configuration has no parent directory")?;
+    private_dir(parent)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join("ainotify-hooks.lock"))?;
+    lock.try_lock()
+        .context("another AINotify process is editing Codex hooks")?;
+    Ok(lock)
+}
+
 pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Action) -> Result<bool> {
     if matches!(tool, Tool::OpenCode) {
         return crate::opencode::update(path, home, binary, action);
@@ -166,6 +182,14 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
     if matches!(tool, Tool::AgyCli) {
         return crate::agy::update(path, home, binary, action);
     }
+    let _lock = if matches!(tool, Tool::Codex)
+        && (matches!(action, Action::Install(_))
+            || matches!(action, Action::Remove) && path.try_exists()?)
+    {
+        Some(lock_codex_hooks(path)?)
+    } else {
+        None
+    };
     let root = match fs::read(path) {
         Ok(bytes) => {
             let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);

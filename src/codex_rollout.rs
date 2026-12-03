@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -12,12 +12,14 @@ use uuid::Uuid;
 use crate::{
     capture_catalog::Source,
     capture_policy::Policy,
+    codex_lifecycle::CodexFrontend,
     hooks::Frontend,
     queue,
     trace::{self, TerminalObservation, TerminalSource, TraceEvent},
 };
 
 const TAIL_BYTES: u64 = 512 * 1024;
+const SESSION_HEADER_BYTES: u64 = 64 * 1024;
 const CANDIDATE_TTL_MS: i64 = 120_000;
 
 pub(crate) fn prepare(db: &Connection) -> Result<()> {
@@ -75,6 +77,7 @@ pub(crate) fn clear_root(db: &mut Connection, frontend_id: &str) -> Result<()> {
 
 pub(crate) fn schedule(
     db: &Connection,
+    binding: &str,
     event: &TraceEvent,
     transcript: Option<String>,
 ) -> Result<()> {
@@ -90,7 +93,7 @@ pub(crate) fn schedule(
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
          WHERE EXISTS (SELECT 1 FROM codex_rollout_roots WHERE frontend_id = ?1)
          ON CONFLICT(frontend_id, session_id, turn_id) DO NOTHING",
-        params![frontend.id(), event.session_id, turn, serde_json::to_string(frontend)?, path, event.observed_at_ms + CANDIDATE_TTL_MS],
+        params![binding, event.session_id, turn, serde_json::to_string(frontend)?, path, event.observed_at_ms + CANDIDATE_TTL_MS],
     )?;
     Ok(())
 }
@@ -104,6 +107,86 @@ fn candidate_name(path: &Path, session: &str) -> bool {
             .is_some_and(|name| {
                 name.starts_with("rollout-") && name.ends_with(&format!("-{session}.jsonl"))
             })
+}
+
+fn scoped_file(root: &Path, path: &Path, session: &str) -> Result<Option<File>> {
+    if !candidate_name(path, session) {
+        return Ok(None);
+    }
+    let resolved = path.canonicalize()?;
+    if !resolved.starts_with(root)
+        || !candidate_name(&resolved, session)
+        || !fs::metadata(&resolved)?.is_file()
+    {
+        return Ok(None);
+    }
+    Ok(Some(File::open(resolved)?))
+}
+
+#[derive(Deserialize)]
+struct SessionHeader<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(borrow)]
+    payload: SessionMetadata<'a>,
+}
+
+#[derive(Deserialize)]
+struct SessionMetadata<'a> {
+    id: Option<&'a str>,
+    session_id: Option<&'a str>,
+    originator: Option<&'a str>,
+    source: Option<serde_json::Value>,
+}
+
+fn read_origin(root: &Path, path: &Path, session: &str) -> Result<Option<CodexFrontend>> {
+    let Some(file) = scoped_file(root, path, session)? else {
+        return Ok(None);
+    };
+    let mut line = Vec::new();
+    BufReader::new(file.take(SESSION_HEADER_BYTES)).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    let Ok(SessionHeader {
+        kind: "session_meta",
+        payload: header,
+    }) = serde_json::from_slice(&line)
+    else {
+        return Ok(None);
+    };
+    if header.session_id.or(header.id) != Some(session) || header.id.is_some_and(|id| id != session)
+    {
+        return Ok(None);
+    }
+    let source = header.source.as_ref().and_then(serde_json::Value::as_str);
+    Ok(match (header.originator, source) {
+        (Some("codex-tui" | "codex_cli_rs" | "codex_exec"), Some("cli" | "exec")) => {
+            Some(CodexFrontend::Cli)
+        }
+        (Some("Codex Desktop"), Some("vscode" | "unknown") | None) => Some(CodexFrontend::Desktop),
+        _ => None,
+    })
+}
+
+pub(crate) fn root(db: &Connection, binding: &str) -> Result<Option<PathBuf>> {
+    db.query_row(
+        "SELECT root FROM codex_rollout_roots WHERE frontend_id = ?1",
+        [binding],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map(|value| value.map(PathBuf::from))
+    .map_err(Into::into)
+}
+
+pub(crate) fn shared_origin(db: &Connection, transcript: &Path, session: &str) -> Option<Frontend> {
+    let root = root(db, "codex").ok().flatten()?;
+    read_origin(&root, transcript, session)
+        .ok()
+        .flatten()?
+        .identity()
+        .ok()
 }
 
 #[derive(Deserialize)]
@@ -128,17 +211,9 @@ fn read_terminal(
     session: &str,
     turn: &str,
 ) -> Result<Option<(&'static str, &'static str)>> {
-    if !candidate_name(path, session) {
+    let Some(mut file) = scoped_file(root, path, session)? else {
         return Ok(None);
-    }
-    let resolved = path.canonicalize()?;
-    if !resolved.starts_with(root)
-        || !candidate_name(&resolved, session)
-        || !fs::metadata(&resolved)?.is_file()
-    {
-        return Ok(None);
-    }
-    let mut file = File::open(resolved)?;
+    };
     let size = file.metadata()?.len();
     let offset = size.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(offset))?;
@@ -234,7 +309,16 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
     };
     for candidate in candidates {
         let identity = params![candidate.frontend_id, candidate.session, candidate.turn];
-        if !allows(policy, &candidate.frontend_id) {
+        let mut frontend: Frontend = serde_json::from_str(&candidate.source)?;
+        if frontend.id() == "codex"
+            && let Some(attributed) =
+                read_origin(&candidate.root, &candidate.path, &candidate.session)
+                    .ok()
+                    .flatten()
+        {
+            frontend = attributed.identity()?;
+        }
+        if !allows(policy, frontend.id()) {
             db.execute(
                 "DELETE FROM codex_rollout_candidates WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
                 identity,
@@ -262,18 +346,7 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
             continue;
         };
         let transaction = db.transaction()?;
-        let allowed: Option<String> = transaction
-            .query_row(
-                "SELECT root FROM codex_rollout_roots WHERE frontend_id = ?1",
-                [&candidate.frontend_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if allowed
-            .as_ref()
-            .is_some_and(|root| Path::new(root) == candidate.root)
-        {
-            let frontend: Frontend = serde_json::from_str(&candidate.source)?;
+        if root(&transaction, &candidate.frontend_id)?.as_ref() == Some(&candidate.root) {
             trace::store_terminal(
                 &transaction,
                 policy,

@@ -30,6 +30,7 @@ export type TraceEvent = {
   kind: string
   native_event: string
   source: string | null
+  frontend_basis?: 'session_origin' | 'shared_unresolved' | 'explicit_binding'
   observed_at_ms: number
   session_id: string
   turn_id: string | null
@@ -68,6 +69,15 @@ export type Capability = {
 }
 export type CaptureConfiguration = {
   state: CaptureState; clients: { id: string; name: string }[]; capabilities: Capability[]
+}
+export type CodexHookOperation = 'status' | 'preview' | 'install' | 'remove'
+export type CodexHookProfile = {
+  path: string
+  default_session_directory: string
+  default_session_directory_exists: boolean
+  opted_in_session_directory: string | null
+  legacy_completion_hook: boolean
+  bindings: { event: string; title: string; installed: boolean; background: boolean; matches_profile: boolean }[]
 }
 type CaptureEdit = { revision: number; rules: CaptureRule[] }
 type WriterCheck = { device_id: string; checked_at_ms: number }
@@ -108,6 +118,8 @@ export const bridge = {
   capturePreview: (edit: CaptureEdit): Promise<CaptureChange[]> => invoke('capture_preview', { edit }),
   captureApply: (edit: CaptureEdit): Promise<CaptureState> => invoke('capture_apply', { edit }),
   captureRollback: (revision: number): Promise<CaptureState> => invoke('capture_rollback', { revision }),
+  codexSharedHooks: (operation: CodexHookOperation, sessionLogs?: boolean): Promise<CodexHookProfile> =>
+    invoke('codex_shared_hooks', { operation, sessionLogs }),
   hookStatus: async (): Promise<HookStatus[]> => native ? invoke('hook_status') : structuredClone(mockHooks),
   changeHook: async (key: string, action: 'install' | 'remove'): Promise<void> => {
     if (native) return invoke('change_hook', { key, action })

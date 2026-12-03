@@ -104,7 +104,7 @@ enum HookAction {
         operation: Operation,
         #[arg(long)]
         tool_home: Option<PathBuf>,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, default_value = "shared")]
         frontend: CodexFrontend,
         /// Opt in to terminal metadata from exact hook-referenced files beneath this directory.
         #[arg(long)]

@@ -4,7 +4,7 @@ use std::{
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool, capture_policy, config,
+    Config, Home, Tool, capture_policy, codex_lifecycle, config,
     hooks::{self, Action},
     queue, trace_query,
 };
@@ -107,6 +107,23 @@ pub struct ConnectionCheck {
 }
 
 type Reply<T> = std::result::Result<T, String>;
+
+#[tauri::command]
+pub async fn codex_shared_hooks(
+    collector: State<'_, Collector>,
+    operation: codex_lifecycle::Operation,
+    session_logs: Option<bool>,
+) -> Reply<codex_lifecycle::SharedProfile> {
+    let home = collector.home.clone();
+    let binary = collector.binary.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || {
+            codex_lifecycle::user_shared_profile(&home, &binary, operation, session_logs)
+        })
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
 
 #[tauri::command]
 pub async fn trace_clients(collector: State<'_, Collector>) -> Reply<Vec<trace_query::Client>> {

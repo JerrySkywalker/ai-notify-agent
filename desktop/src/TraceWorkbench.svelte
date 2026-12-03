@@ -285,6 +285,11 @@
       {#if inspected}
         <dl>
           <dt>{chinese ? '来源' : 'Source'}</dt><dd>{inspected.source ?? inspected.tool}</dd>
+          {#if inspected.frontend_basis === 'session_origin'}
+            <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '会话创建端（本机会话元数据）' : 'Session creator (local session metadata)'}</dd>
+          {:else if inspected.frontend_basis === 'shared_unresolved'}
+            <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '共享 Hook，入口未确认' : 'Shared hook, client undetermined'}</dd>
+          {/if}
           {#if inspected.confirmation_sources?.length > 1}<dt>{chinese ? '终态确认来源' : 'Terminal confirmation sources'}</dt><dd>{inspected.confirmation_sources.join(' · ')}</dd>{/if}
           <dt>{chinese ? '原生事件' : 'Native event'}</dt><dd><code>{inspected.native_event}</code></dd>
           <dt>{chinese ? '观测时间' : 'Observed at'}</dt><dd>{time(inspected.observed_at_ms, true)}</dd>

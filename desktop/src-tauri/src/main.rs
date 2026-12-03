@@ -354,6 +354,7 @@ fn run() -> Result<()> {
             commands::trace_sessions,
             commands::trace_window,
             commands::trace_turn_anchor,
+            commands::codex_shared_hooks,
             commands::capture_configuration,
             commands::capture_preview,
             commands::capture_apply,

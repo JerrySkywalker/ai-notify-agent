@@ -7,6 +7,7 @@
   import TraceWorkbench from './TraceWorkbench.svelte'
   import { readTraceView, saveTraceView } from './trace-view'
   import CaptureSources from './CaptureSources.svelte'
+  import CodexHooks from './CodexHooks.svelte'
   import { toDataURL } from 'qrcode'
 
   const params = new URLSearchParams(window.location.search)
@@ -390,6 +391,7 @@
       {:else if page === 'sources'}
         <CaptureSources {chinese} openHooks={() => go('hooks')} />
       {:else if page === 'hooks'}
+        {#if native}<CodexHooks {chinese} />{/if}
         <section class="surface hook-list">
           <div class="section-title"><h2>{t.hookTitle}</h2><span>{t.stop}</span></div>
           {#each hooks as hook (hook.tool)}
