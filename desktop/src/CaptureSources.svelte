@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { bridge, native, type Capability, type CaptureChange, type CaptureConfiguration, type CaptureDecision,
-    type CaptureKey, type CaptureRule, type CaptureSource, type CaptureState } from './bridge'
+    type CaptureKey, type CaptureRule, type CaptureSource, type CaptureState, type CodexPassiveStatus } from './bridge'
 
   let { chinese, openHooks }: { chinese: boolean; openHooks: () => void } = $props()
   const text = (zh: string, en: string) => chinese ? zh : en
@@ -33,6 +33,7 @@
   const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout'
 
   let configuration = $state<CaptureConfiguration>()
+  let passive = $state<CodexPassiveStatus>()
   let draft = $state<Record<string, CaptureRule>>({})
   let client = $state('codex-desktop')
   let source = $state('')
@@ -133,6 +134,16 @@
       configuration = await bridge.captureConfiguration()
       resetDraft(configuration.state)
       selected = []
+      passive = await bridge.codexPassiveStatus()
+    })
+  }
+
+  function togglePassive() {
+    return run(async () => {
+      passive = await bridge.codexPassiveSet(!passive?.directory)
+      feedback = passive.directory
+        ? text('已启用 Codex 日志采集。', 'Codex transcript capture enabled.')
+        : text('已停止 Codex 日志采集。', 'Codex transcript capture stopped.')
     })
   }
 
@@ -178,6 +189,18 @@
     </div>
     {#if error}<p class="feedback error" role="alert">{error}</p>{/if}
     {#if feedback}<p class="feedback" role="status">{feedback}</p>{/if}
+    {#if passive}
+      <details class="surface passive-card">
+        <summary>{text('Codex 无 Hook 日志采集', 'Codex transcript capture without hooks')} · {passive.directory ? text('已启用', 'Enabled') : text('已停用', 'Disabled')}</summary>
+        <div class="passive-options">
+          <small>{text('只采集启用后写入的事件元数据。', 'Capture metadata for events written after enrollment.')}</small>
+          <button class="secondary" type="button" onclick={togglePassive} disabled={busy}>
+            {passive.directory ? text('停止日志采集', 'Stop transcript capture') : text('启用日志采集', 'Enable transcript capture')}
+          </button>
+          <code>{passive.directory ?? passive.suggested_directory}</code>
+        </div>
+      </details>
+    {/if}
     {#if configuration}
       <fieldset class="views">
         <legend>{text('能力表视图', 'Capability view')}</legend>
@@ -281,8 +304,8 @@
           </tbody>
         </table>
       </div>
-      <small>{text('规则作用于新的生命周期事件，已入队的通知按原决定处理。会话日志终态需提前选定目录并由 Hook 提供会话定位。',
-        'Rules apply to new lifecycle events. Queued notifications keep their original decision. Transcript terminal capture needs an opted-in directory and a Hook-provided session reference.')}</small>
+      <small>{text('规则作用于新的生命周期事件，已入队的通知按原决定处理。',
+        'Rules apply to new lifecycle events. Queued notifications keep their original decision.')}</small>
     {/if}
   {/if}
 </section>
@@ -292,6 +315,10 @@
   .policy-toolbar, .bulk, .preview-heading { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .policy-toolbar .subtle, .capture-sources button { font-size: 12px; min-height: 27px; }
   .policy-revision { white-space: nowrap; }
+  .passive-card { padding: 4px 8px; }
+  .passive-card summary { cursor: pointer; }
+  .passive-options { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 9px; padding-top: 6px; }
+  .passive-options code { flex-basis: 100%; }
   fieldset { min-width: 0; border: 1px solid var(--border); border-radius: 8px; margin: 0; padding: 6px 8px 8px; }
   legend { color: var(--muted); }
   .views { display: grid; grid-template-columns: repeat(4, minmax(105px, 1fr)); gap: 7px; }

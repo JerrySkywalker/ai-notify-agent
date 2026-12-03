@@ -32,6 +32,7 @@ export type TraceEvent = {
   source: string | null
   frontend_basis?: 'session_origin' | 'shared_unresolved' | 'explicit_binding'
   observed_at_ms: number
+  collected_at_ms?: number
   session_id: string
   turn_id: string | null
   model: string | null
@@ -69,6 +70,12 @@ export type Capability = {
 }
 export type CaptureConfiguration = {
   state: CaptureState; clients: { id: string; name: string }[]; capabilities: Capability[]
+}
+export type CodexPassiveStatus = {
+  directory: string | null
+  enabled_at_ms: number | null
+  tracked_files: number
+  suggested_directory: string
 }
 export type CodexHookOperation = 'status' | 'preview' | 'install' | 'remove'
 export type CodexHookProfile = {
@@ -115,6 +122,8 @@ export const bridge = {
     window.open('?trace', 'ainotify-trace', 'width=1040,height=650')
   },
   captureConfiguration: (): Promise<CaptureConfiguration> => invoke('capture_configuration'),
+  codexPassiveStatus: (): Promise<CodexPassiveStatus> => invoke('codex_passive_status'),
+  codexPassiveSet: (enabled: boolean): Promise<CodexPassiveStatus> => invoke('codex_passive_set', { enabled }),
   capturePreview: (edit: CaptureEdit): Promise<CaptureChange[]> => invoke('capture_preview', { edit }),
   captureApply: (edit: CaptureEdit): Promise<CaptureState> => invoke('capture_apply', { edit }),
   captureRollback: (revision: number): Promise<CaptureState> => invoke('capture_rollback', { revision }),

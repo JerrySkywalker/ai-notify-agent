@@ -6,6 +6,7 @@ use std::{
 use ai_notify_agent::{
     Config, Home, Tool,
     codex_lifecycle::{self, CodexFrontend, Operation},
+    codex_passive,
     hooks::{self, Action, Frontend},
     queue, trace,
 };
@@ -81,6 +82,11 @@ enum Command {
         #[arg(long, value_enum)]
         frontend: CodexFrontend,
     },
+    /// Observe metadata from Codex sessions independently of native hooks.
+    WatchCodex {
+        #[command(subcommand)]
+        action: CodexWatchAction,
+    },
     #[command(hide = true)]
     Hook {
         #[arg(value_enum)]
@@ -94,6 +100,16 @@ enum Command {
         #[arg(long, hide = true)]
         event: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum CodexWatchAction {
+    Enable {
+        #[arg(long)]
+        sessions_dir: Option<PathBuf>,
+    },
+    Disable,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -146,6 +162,16 @@ fn main() -> Result<()> {
         }
         Command::TraceIngestCodex { frontend } => {
             trace::record_codex_terminal(&home, frontend.identity()?, io::stdin().lock())?;
+        }
+        Command::WatchCodex { action } => {
+            let status = match action {
+                CodexWatchAction::Enable { sessions_dir } => {
+                    codex_passive::enable(&home, sessions_dir.as_deref())
+                }
+                CodexWatchAction::Disable => codex_passive::disable(&home),
+                CodexWatchAction::Status => codex_passive::status(&home),
+            }?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
         Command::Queue => println!("{}", serde_json::to_string_pretty(&queue::status(&home)?)?),
         Command::RetryRejected { id } => queue::resolve_rejected(&home, id, true)?,

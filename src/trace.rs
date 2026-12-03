@@ -13,7 +13,7 @@ use crate::{
     Home,
     capture_catalog::{Source, hook_action},
     capture_policy::Policy,
-    codex_rollout,
+    codex_passive, codex_rollout,
     config::{atomic_write, private_dir},
     hooks::Frontend,
     queue, trace_query,
@@ -69,6 +69,8 @@ pub struct TraceEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontend_basis: Option<String>,
     pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collected_at_ms: Option<i64>,
     pub session_id: String,
     pub turn_id: Option<String>,
     pub model: Option<String>,
@@ -104,7 +106,7 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
 
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= 4 {
+    if version >= 5 {
         return Ok(());
     }
     let transaction =
@@ -132,13 +134,16 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
                   AND json_extract(payload, '$.source') IN ('codex-app-server', 'codex-rollout');",
         )?;
         trace_query::install_revision_triggers(&transaction)?;
-        transaction.pragma_update(None, "user_version", 4)?;
+    }
+    if version < 5 {
+        codex_passive::prepare(&transaction)?;
+        transaction.pragma_update(None, "user_version", 5)?;
     }
     transaction.commit()?;
     Ok(())
 }
 
-fn field(value: Option<String>, max: usize) -> Option<String> {
+pub(crate) fn field(value: Option<String>, max: usize) -> Option<String> {
     value.filter(|text| {
         !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
     })
@@ -200,6 +205,7 @@ pub fn capture_codex(
         source: Some("codex-hook".to_owned()),
         frontend_basis: basis,
         observed_at_ms: queue::now(),
+        collected_at_ms: None,
         session_id,
         turn_id: field(hook.turn_id, 512),
         model: field(hook.model, 128),
@@ -220,7 +226,7 @@ pub fn capture_codex(
     Ok(())
 }
 
-fn writable(home: &Home) -> Result<Connection> {
+pub(crate) fn writable(home: &Home) -> Result<Connection> {
     let db = Connection::open_with_flags(store_path(home), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(15))?;
     // Bound the data file independently of the sender's queue quota.
@@ -229,7 +235,7 @@ fn writable(home: &Home) -> Result<Connection> {
     Ok(db)
 }
 
-fn insert(db: &Connection, event: &TraceEvent) -> Result<bool> {
+pub(crate) fn insert(db: &Connection, event: &TraceEvent) -> Result<bool> {
     db.execute(
         "INSERT INTO events (id, session_id, payload) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO NOTHING",
@@ -271,6 +277,7 @@ pub fn record_codex_terminal(home: &Home, frontend: Frontend, input: impl Read) 
             status,
             source: TerminalSource::AppServer,
             native: &notification.method,
+            source_at_ms: None,
         },
     )?;
     transaction.commit()?;
@@ -289,6 +296,7 @@ pub(crate) struct TerminalObservation<'a> {
     pub status: &'a str,
     pub source: TerminalSource,
     pub native: &'a str,
+    pub source_at_ms: Option<i64>,
 }
 
 pub(crate) fn store_terminal(
@@ -303,6 +311,7 @@ pub(crate) fn store_terminal(
         status,
         source,
         native,
+        source_at_ms,
     } = observation;
     let (mode, source) = match source {
         TerminalSource::AppServer => (Source::AppServer, "codex-app-server"),
@@ -328,7 +337,8 @@ pub(crate) fn store_terminal(
         native_event: native.to_owned(),
         source: Some(source.to_owned()),
         frontend_basis: None,
-        observed_at_ms: queue::now(),
+        observed_at_ms: source_at_ms.unwrap_or_else(queue::now),
+        collected_at_ms: source_at_ms.map(|_| queue::now()),
         session_id: session.to_owned(),
         turn_id: Some(turn_id.to_owned()),
         model: None,
@@ -386,7 +396,12 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     }
     let mut db = writable(home)?;
     if Policy::load(home)
-        .and_then(|policy| codex_rollout::resolve(&mut db, &policy))
+        .and_then(|policy| {
+            if codex_passive::tick(&mut db, &policy).is_err() {
+                eprintln!("AINotify trace: passive session discovery will retry on the next tick");
+            }
+            codex_rollout::resolve(&mut db, &policy)
+        })
         .is_err()
     {
         eprintln!("AINotify trace: local Codex terminal observations remain pending");
@@ -582,6 +597,7 @@ mod tests {
                     status: "completed",
                     source: TerminalSource::Rollout,
                     native: "task_complete",
+                    source_at_ms: None,
                 },
             )
             .unwrap();
@@ -642,7 +658,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema, 4);
+        assert_eq!(schema, 5);
         assert_eq!(outstanding, 1);
         assert_eq!(
             recent(&home, Some("existing"), 1).unwrap()[0]

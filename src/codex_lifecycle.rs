@@ -25,7 +25,8 @@ pub enum Operation {
     Status,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
 pub enum CodexFrontend {
     Shared,
     Desktop,

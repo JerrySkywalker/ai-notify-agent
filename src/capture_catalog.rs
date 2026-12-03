@@ -304,6 +304,63 @@ pub fn catalog() -> Vec<Capability> {
             }
             result.push(row(client, Rollout, action, native, name, log, LocalReplay));
         }
+        for (action, native, name, condition) in [
+            (
+                "session.discovered",
+                "session_meta",
+                ("发现会话", "Session discovered"),
+                (
+                    "启用后新写入的会话头",
+                    "Session header written after enrollment",
+                ),
+            ),
+            (
+                "turn.started",
+                "task_started / turn_started",
+                ("轮次开始", "Turn started"),
+                ("原生开始记录带轮次 ID", "Native start has a turn ID"),
+            ),
+            (
+                "turn.input_observed",
+                "user_message / item_completed",
+                ("观察到输入", "Input observed"),
+                (
+                    "只记录输入出现的时间和关联 ID",
+                    "Records the input time and IDs",
+                ),
+            ),
+            (
+                "model.configured",
+                "turn_context",
+                ("轮次模型配置", "Turn model configured"),
+                ("会话记录提供模型名", "Session event provides a model name"),
+            ),
+            (
+                "tool.call_observed",
+                "function_call / custom_tool_call",
+                ("观察到工具调用", "Tool call observed"),
+                ("会话记录提供调用 ID", "Session event provides a call ID"),
+            ),
+            (
+                "tool.output_observed",
+                "function_call_output / custom_tool_call_output",
+                ("观察到工具返回", "Tool output observed"),
+                (
+                    "只记录返回信号与调用 ID",
+                    "Records the return signal and call ID",
+                ),
+            ),
+        ] {
+            result.push(row(
+                client,
+                Rollout,
+                action,
+                native,
+                name,
+                condition,
+                LocalReplay,
+            ));
+        }
     }
     for client in ["opencode-desktop", "opencode-cli"] {
         result.push(row(

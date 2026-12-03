@@ -109,7 +109,7 @@ fn candidate_name(path: &Path, session: &str) -> bool {
             })
 }
 
-fn scoped_file(root: &Path, path: &Path, session: &str) -> Result<Option<File>> {
+pub(crate) fn scoped_file(root: &Path, path: &Path, session: &str) -> Result<Option<File>> {
     if !candidate_name(path, session) {
         return Ok(None);
     }
@@ -139,7 +139,11 @@ struct SessionMetadata<'a> {
     source: Option<serde_json::Value>,
 }
 
-fn read_origin(root: &Path, path: &Path, session: &str) -> Result<Option<CodexFrontend>> {
+pub(crate) fn session_origin(
+    root: &Path,
+    path: &Path,
+    session: &str,
+) -> Result<Option<CodexFrontend>> {
     let Some(file) = scoped_file(root, path, session)? else {
         return Ok(None);
     };
@@ -160,13 +164,18 @@ fn read_origin(root: &Path, path: &Path, session: &str) -> Result<Option<CodexFr
         return Ok(None);
     }
     let source = header.source.as_ref().and_then(serde_json::Value::as_str);
-    Ok(match (header.originator, source) {
+    let frontend = match (header.originator, source) {
         (Some("codex-tui" | "codex_cli_rs" | "codex_exec"), Some("cli" | "exec")) => {
-            Some(CodexFrontend::Cli)
+            CodexFrontend::Cli
         }
-        (Some("Codex Desktop"), Some("vscode" | "unknown") | None) => Some(CodexFrontend::Desktop),
-        _ => None,
-    })
+        (Some("Codex Desktop"), Some("vscode" | "unknown") | None) => CodexFrontend::Desktop,
+        _ => CodexFrontend::Shared,
+    };
+    Ok(Some(frontend))
+}
+
+fn read_origin(root: &Path, path: &Path, session: &str) -> Result<Option<CodexFrontend>> {
+    Ok(session_origin(root, path, session)?.filter(|value| *value != CodexFrontend::Shared))
 }
 
 pub(crate) fn root(db: &Connection, binding: &str) -> Result<Option<PathBuf>> {
@@ -357,6 +366,7 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
                     status,
                     source: TerminalSource::Rollout,
                     native,
+                    source_at_ms: None,
                 },
             )?;
         }

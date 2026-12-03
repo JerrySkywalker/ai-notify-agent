@@ -4,7 +4,7 @@ use std::{
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool, capture_policy, codex_lifecycle, config,
+    Config, Home, Tool, capture_policy, codex_lifecycle, codex_passive, config,
     hooks::{self, Action},
     queue, trace_query,
 };
@@ -107,6 +107,35 @@ pub struct ConnectionCheck {
 }
 
 type Reply<T> = std::result::Result<T, String>;
+
+#[tauri::command]
+pub async fn codex_passive_status(collector: State<'_, Collector>) -> Reply<codex_passive::Status> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || codex_passive::status(&home))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn codex_passive_set(
+    collector: State<'_, Collector>,
+    enabled: bool,
+) -> Reply<codex_passive::Status> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || {
+            if enabled {
+                codex_passive::enable(&home, None)
+            } else {
+                codex_passive::disable(&home)
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
 
 #[tauri::command]
 pub async fn codex_shared_hooks(

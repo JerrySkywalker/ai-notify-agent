@@ -27,8 +27,11 @@
   const inspected = $derived(visible.find(event => event.id === selected))
   const labels: Record<string, [string, string]> = {
     'session.started': ['会话开始', 'Session started'],
+    'session.discovered': ['发现会话', 'Session discovered'],
     'session.resumed': ['会话恢复', 'Session resumed'],
     'turn.input': ['提交输入', 'Prompt submitted'],
+    'turn.started': ['轮次开始', 'Turn started'],
+    'turn.input_observed': ['观察到输入', 'Input observed'],
     'turn.stop_observed': ['观察到停止 · 待确认', 'Stop observed · pending confirmation'],
     'turn.interrupt_observed': ['观察到中断', 'Interrupt observed'],
     'turn.completed': ['轮次完成', 'Turn completed'],
@@ -36,8 +39,11 @@
     'turn.cancelled': ['轮次取消', 'Turn interrupted'],
     'model.requested': ['模型请求开始', 'Model request started'],
     'model.responded': ['模型请求结束', 'Model request ended'],
+    'model.configured': ['轮次模型配置', 'Turn model configured'],
     'tool.started': ['工具开始', 'Tool started'],
     'tool.result_observed': ['观察到工具结果', 'Tool result observed'],
+    'tool.call_observed': ['观察到工具调用', 'Tool call observed'],
+    'tool.output_observed': ['观察到工具返回', 'Tool output observed'],
     'permission.requested': ['请求审批', 'Permission requested'],
     'context.compacting': ['开始压缩上下文', 'Context compaction started'],
     'context.compacted': ['上下文压缩结束', 'Context compaction ended'],
@@ -288,11 +294,12 @@
           {#if inspected.frontend_basis === 'session_origin'}
             <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '会话创建端（本机会话元数据）' : 'Session creator (local session metadata)'}</dd>
           {:else if inspected.frontend_basis === 'shared_unresolved'}
-            <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '共享 Hook，入口未确认' : 'Shared hook, client undetermined'}</dd>
+            <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '客户端入口未确认' : 'Client undetermined'}</dd>
           {/if}
           {#if inspected.confirmation_sources?.length > 1}<dt>{chinese ? '终态确认来源' : 'Terminal confirmation sources'}</dt><dd>{inspected.confirmation_sources.join(' · ')}</dd>{/if}
           <dt>{chinese ? '原生事件' : 'Native event'}</dt><dd><code>{inspected.native_event}</code></dd>
           <dt>{chinese ? '观测时间' : 'Observed at'}</dt><dd>{time(inspected.observed_at_ms, true)}</dd>
+          {#if inspected.collected_at_ms != null}<dt>{chinese ? '采集时间' : 'Collected at'}</dt><dd>{time(inspected.collected_at_ms, true)}</dd>{/if}
           {#if inspected.model}<dt>{chinese ? '模型' : 'Model'}</dt><dd>{inspected.model}</dd>{/if}
           {#if inspected.tool_name}<dt>{chinese ? '工具' : 'Tool'}</dt><dd>{inspected.tool_name}</dd>{/if}
           {#if inspected.call_id}<dt>{chinese ? '调用 ID' : 'Call ID'}</dt><dd><code>{inspected.call_id}</code></dd>{/if}

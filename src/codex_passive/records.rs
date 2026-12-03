@@ -1,0 +1,338 @@
+use anyhow::Result;
+use rusqlite::{Connection, Statement};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    capture_catalog::Source,
+    capture_policy::Policy,
+    codex_lifecycle::CodexFrontend,
+    hooks::Frontend,
+    queue,
+    trace::{self, TerminalObservation, TerminalSource, TraceEvent, field},
+};
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct StreamState {
+    pub frontend: Option<CodexFrontend>,
+    active_turn: Option<String>,
+    discarding_line: bool,
+}
+
+pub(super) struct Batch {
+    pub state: StreamState,
+    pub offset: u64,
+    pub more: bool,
+    bytes: Vec<u8>,
+    first_byte: u64,
+}
+
+impl Batch {
+    pub(super) fn decode(
+        mut state: StreamState,
+        offset: u64,
+        mut bytes: Vec<u8>,
+        len: u64,
+        limit: usize,
+    ) -> Self {
+        let full = bytes.len() >= limit;
+        let (first, consumed) = match bytes.iter().rposition(|byte| *byte == b'\n') {
+            Some(last) => {
+                let first = if state.discarding_line {
+                    bytes
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(0, |index| index + 1)
+                } else {
+                    0
+                };
+                state.discarding_line = false;
+                (first, last + 1)
+            }
+            None if full || state.discarding_line => {
+                state.discarding_line = true;
+                (bytes.len(), bytes.len())
+            }
+            None => (0, 0),
+        };
+        let offset_after = offset + consumed as u64;
+        bytes.truncate(consumed);
+        if first > 0 {
+            bytes.drain(..first);
+        }
+        Self {
+            state,
+            offset: offset_after,
+            more: full && offset_after < len,
+            bytes,
+            first_byte: offset + first as u64,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Line {
+    timestamp: String,
+    ordinal: Option<u64>,
+    #[serde(rename = "type")]
+    event: String,
+    payload: Payload,
+}
+
+#[derive(Deserialize)]
+struct Payload {
+    #[serde(rename = "type")]
+    event: Option<String>,
+    turn_id: Option<String>,
+    model: Option<String>,
+    name: Option<String>,
+    call_id: Option<String>,
+    item: Option<Item>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+}
+
+struct Context<'a> {
+    db: &'a Connection,
+    policy: &'a Policy,
+    frontend: &'a Frontend,
+    session: &'a str,
+    since: i64,
+}
+
+pub(super) fn collect(
+    db: &Connection,
+    policy: &Policy,
+    session: &str,
+    since: i64,
+    batch: &mut Batch,
+) -> Result<()> {
+    let frontend = batch
+        .state
+        .frontend
+        .unwrap_or(CodexFrontend::Shared)
+        .identity()?;
+    let context = Context {
+        db,
+        policy,
+        frontend: &frontend,
+        session,
+        since,
+    };
+    let mut stamp =
+        db.prepare_cached("SELECT CAST(round(unixepoch(?1, 'subsec') * 1000) AS INTEGER)")?;
+    let mut offset = batch.first_byte;
+    for bytes in batch.bytes.split_inclusive(|byte| *byte == b'\n') {
+        if let Ok(line) = serde_json::from_slice::<Line>(bytes) {
+            observe(&context, &mut stamp, &mut batch.state, line, offset)?;
+        }
+        offset += bytes.len() as u64;
+    }
+    Ok(())
+}
+
+struct Marker<'a> {
+    kind: &'static str,
+    native: &'a str,
+    turn: Option<&'a str>,
+    related_id: Option<&'a str>,
+    tool: Option<String>,
+    model: Option<String>,
+}
+
+fn observe(
+    context: &Context<'_>,
+    stamp: &mut Statement<'_>,
+    stream: &mut StreamState,
+    line: Line,
+    offset: u64,
+) -> Result<()> {
+    let Line {
+        timestamp,
+        ordinal,
+        event,
+        payload,
+    } = line;
+    let native = payload.event.as_deref().unwrap_or(&event);
+    let at: Option<i64> = stamp.query_row([&timestamp], |row| row.get(0))?;
+    let Some(at) = at else { return Ok(()) };
+    let event_turn = field(payload.turn_id, 512);
+    if event == "event_msg" && matches!(native, "task_started" | "turn_started") {
+        stream.active_turn.clone_from(&event_turn);
+    }
+    if event == "turn_context"
+        && let Some(turn) = &event_turn
+    {
+        stream.active_turn = Some(turn.clone());
+    }
+    let status = match (event.as_str(), native) {
+        ("event_msg", "task_complete" | "turn_complete") => Some(if payload.error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        }),
+        ("event_msg", "turn_aborted") => Some(if payload.error.is_some() {
+            "failed"
+        } else {
+            "interrupted"
+        }),
+        _ => None,
+    };
+    if let Some(status) = status {
+        if let Some(turn) = event_turn.as_deref() {
+            if stream.active_turn.as_deref() == Some(turn) {
+                stream.active_turn = None;
+            }
+            if at >= context.since {
+                trace::store_terminal(
+                    context.db,
+                    context.policy,
+                    TerminalObservation {
+                        frontend: context.frontend.clone(),
+                        session: context.session,
+                        turn_id: turn,
+                        status,
+                        source: TerminalSource::Rollout,
+                        native,
+                        source_at_ms: Some(at),
+                    },
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    if at < context.since {
+        return Ok(());
+    }
+    let turn = event_turn.as_deref().or(stream.active_turn.as_deref());
+    let name = field(payload.name, 128);
+    let model = field(payload.model, 128);
+    let call_id = field(payload.call_id, 512);
+    let item = payload.item;
+    let item_id = field(item.as_ref().and_then(|item| item.id.clone()), 512);
+    let (kind, related_id, marker_key) = match (event.as_str(), native) {
+        ("session_meta", _) => ("session.discovered", None, 0),
+        ("event_msg", "task_started" | "turn_started") if event_turn.is_some() => {
+            ("turn.started", None, 0)
+        }
+        ("event_msg", "user_message") => ("turn.input_observed", None, ordinal.unwrap_or(offset)),
+        ("event_msg", "item_completed")
+            if item.as_ref().is_some_and(|item| {
+                matches!(item.kind.as_str(), "user_message" | "UserMessage")
+            }) =>
+        {
+            (
+                "turn.input_observed",
+                item_id.as_deref(),
+                if item_id.is_some() {
+                    0
+                } else {
+                    ordinal.unwrap_or(offset)
+                },
+            )
+        }
+        ("turn_context", _) if model.is_some() && event_turn.is_some() => {
+            ("model.configured", model.as_deref(), 0)
+        }
+        ("response_item", "function_call" | "custom_tool_call") if call_id.is_some() => {
+            ("tool.call_observed", call_id.as_deref(), 0)
+        }
+        ("response_item", "function_call_output" | "custom_tool_call_output")
+            if call_id.is_some() =>
+        {
+            ("tool.output_observed", call_id.as_deref(), 0)
+        }
+        _ => return Ok(()),
+    };
+    let capture = context
+        .policy
+        .decision(context.frontend.id(), Source::Rollout, kind)
+        .capture;
+    if !capture {
+        return Ok(());
+    }
+    let marker = Marker {
+        kind,
+        native,
+        turn,
+        related_id,
+        tool: name,
+        model: if kind == "model.configured" {
+            model.clone()
+        } else {
+            None
+        },
+    };
+    store(context, at, marker_key, marker)
+}
+
+fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result<()> {
+    let marker_key = serde_json::to_vec(&(
+        "ainotify:codex-passive",
+        context.session,
+        marker.turn,
+        marker.kind,
+        marker.related_id,
+        key,
+    ))?;
+    let basis = if context.frontend.id() == "codex" {
+        "shared_unresolved"
+    } else {
+        "session_origin"
+    };
+    trace::insert(
+        context.db,
+        &TraceEvent {
+            schema_version: 1,
+            id: Uuid::new_v5(&Uuid::NAMESPACE_URL, &marker_key),
+            tool: "codex".into(),
+            frontend: Some(context.frontend.clone()),
+            kind: marker.kind.into(),
+            native_event: marker.native.into(),
+            source: Some("codex-rollout".into()),
+            frontend_basis: Some(basis.into()),
+            observed_at_ms: at,
+            collected_at_ms: Some(queue::now()),
+            session_id: context.session.into(),
+            turn_id: marker.turn.map(str::to_owned),
+            model: marker.model,
+            tool_name: marker.tool,
+            call_id: if marker.kind.starts_with("tool.") {
+                marker.related_id.map(str::to_owned)
+            } else {
+                None
+            },
+            agent_id: None,
+            agent_type: None,
+            status: None,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discards_overlong_lines_but_holds_short_incomplete_lines() {
+        let short = Batch::decode(StreamState::default(), 0, b"partial".to_vec(), 7, 8);
+        assert_eq!(short.offset, 0);
+        assert!(!short.more);
+        let first = Batch::decode(StreamState::default(), 0, b"oversize".to_vec(), 16, 8);
+        assert!(first.state.discarding_line && first.more);
+        assert_eq!(first.offset, 8);
+        let second = Batch::decode(first.state, first.offset, b"x\n{}\n!!".to_vec(), 15, 8);
+        assert!(!second.state.discarding_line);
+        assert_eq!(second.offset, 13);
+        assert_eq!(second.bytes, b"{}\n");
+        assert_eq!(second.first_byte, 10);
+    }
+}

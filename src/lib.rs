@@ -2,6 +2,7 @@ pub mod agy;
 pub mod capture_catalog;
 pub mod capture_policy;
 pub mod codex_lifecycle;
+pub mod codex_passive;
 mod codex_rollout;
 pub mod config;
 pub mod copilot;
