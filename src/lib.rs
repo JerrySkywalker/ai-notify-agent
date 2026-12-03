@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod agy;
 pub mod capture_catalog;
 pub mod capture_policy;

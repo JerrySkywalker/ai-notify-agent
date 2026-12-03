@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -14,6 +15,7 @@ use crate::{
     config::atomic_write,
     hooks::{Action, Frontend},
     queue,
+    trace::{self, TraceEvent},
 };
 
 const MANAGED: &str = "// Managed by AINotify OpenCode v2 integration\n";
@@ -86,6 +88,51 @@ struct Completion {
 pub(crate) fn completion_id(session: &str, message: &str) -> Uuid {
     let identity = json!(["ainotify:opencode", session, message]).to_string();
     Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes())
+}
+
+pub(crate) fn prepare(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS opencode_terminal_sources (
+            event_id TEXT NOT NULL REFERENCES events(id),
+            source TEXT NOT NULL,
+            local_turn_id TEXT,
+            PRIMARY KEY(event_id, source)
+        ) WITHOUT ROWID;
+        INSERT OR IGNORE INTO opencode_terminal_sources (event_id, source)
+            SELECT id, json_extract(payload, '$.source') FROM events
+            WHERE kind = 'turn.completed'
+              AND json_extract(payload, '$.source') IN ('opencode-sse-v1', 'opencode-sse-v2');
+        CREATE TRIGGER IF NOT EXISTS trace_opencode_confirmation_insert
+        AFTER INSERT ON opencode_terminal_sources BEGIN
+          UPDATE trace_sessions SET revision = revision + 1 WHERE (client_id, session_id) =
+            (SELECT client_id, session_id FROM events WHERE id = new.event_id);
+        END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn confirm(
+    db: &mut Connection,
+    event: &TraceEvent,
+    notify: bool,
+    local_turn: Option<&str>,
+) -> Result<()> {
+    let transaction = db.transaction()?;
+    trace::insert(&transaction, event)?;
+    let id = event.id.to_string();
+    let changed = transaction.execute(
+        "INSERT OR IGNORE INTO opencode_terminal_sources(event_id, source, local_turn_id)
+         VALUES (?1, ?2, ?3)",
+        params![id, event.source, local_turn],
+    )?;
+    if changed != 0 && notify {
+        transaction.execute(
+            "INSERT OR IGNORE INTO confirmed_turn_outbox(event_id) VALUES (?1)",
+            [id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Result<()> {

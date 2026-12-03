@@ -326,14 +326,10 @@ fn record(
             _ => None,
         },
     };
-    let txn = db.transaction()?;
-    if trace::insert(&txn, &event)? && complete && decision.notify {
-        txn.execute(
-            "INSERT INTO confirmed_turn_outbox(event_id) VALUES (?1)",
-            [id.to_string()],
-        )?;
+    if complete {
+        return opencode::confirm(db, &event, decision.notify, None);
     }
-    txn.commit()?;
+    trace::insert(db, &event)?;
     Ok(())
 }
 

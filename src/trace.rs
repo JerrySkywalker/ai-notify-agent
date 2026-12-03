@@ -104,9 +104,11 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
     event_id TEXT PRIMARY KEY REFERENCES events(id)
 );";
 
+pub(crate) const SCHEMA_VERSION: u32 = 6;
+
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= 5 {
+    if version >= SCHEMA_VERSION {
         return Ok(());
     }
     let transaction =
@@ -137,7 +139,10 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     }
     if version < 5 {
         codex_passive::prepare(&transaction)?;
-        transaction.pragma_update(None, "user_version", 5)?;
+    }
+    if version < 6 {
+        crate::opencode::prepare(&transaction)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction.commit()?;
     Ok(())
@@ -664,7 +669,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema, 5);
+        assert_eq!(schema, SCHEMA_VERSION);
         assert_eq!(outstanding, 1);
         assert_eq!(
             recent(&home, Some("existing"), 1).unwrap()[0]

@@ -1,10 +1,11 @@
 use std::{
+    ffi::OsString,
     io::{self, Read},
     path::PathBuf,
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool,
+    Config, Home, Tool, acp,
     codex_lifecycle::{self, CodexFrontend, Operation},
     codex_passive,
     hooks::{self, Action, Frontend},
@@ -100,6 +101,14 @@ enum Command {
         /// Read the optional HTTP Basic password from stdin to EOF.
         #[arg(long)]
         password_stdin: bool,
+    },
+    /// Forward an explicit OpenCode ACP v1 stdio connection and observe metadata.
+    ObserveAcp {
+        #[arg(long, value_enum)]
+        frontend: acp::Client,
+        /// The agent executable and its arguments after --.
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<OsString>,
     },
     #[command(hide = true)]
     Hook {
@@ -210,6 +219,12 @@ fn main() -> Result<()> {
                 &username,
                 password_stdin.then(|| password.trim_end_matches(['\r', '\n'])),
             )?;
+        }
+        Command::ObserveAcp { frontend, command } => {
+            let code = acp::run(home, frontend, command)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Command::Queue => println!("{}", serde_json::to_string_pretty(&queue::status(&home)?)?),
         Command::RetryRejected { id } => queue::resolve_rejected(&home, id, true)?,

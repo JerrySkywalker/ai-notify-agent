@@ -568,7 +568,164 @@ pub fn catalog() -> Vec<Capability> {
             AdapterImplemented,
         ));
     }
-    for client in ["opencode-cli", "agy-cli", "copilot-cli"] {
+    for client in ["opencode-cli", "opencode-desktop"] {
+        let (tool_failure, permission) = if client == "opencode-cli" {
+            (LocalReplay, NativeLocal)
+        } else {
+            (NativeLocal, LocalReplay)
+        };
+        for (action, native, name, condition, evidence) in [
+            (
+                "session.started",
+                "session/new / session/fork",
+                ("创建会话", "Session created"),
+                (
+                    "成功响应提供会话 ID",
+                    "Successful response supplies a session ID",
+                ),
+                NativeLocal,
+            ),
+            (
+                "session.resumed",
+                "session/load / session/resume",
+                ("恢复会话", "Session resumed"),
+                (
+                    "宿主完成已协商的恢复请求",
+                    "Host completes a negotiated session resume",
+                ),
+                LocalReplay,
+            ),
+            (
+                "turn.input",
+                "session/prompt",
+                ("提交输入", "Prompt submitted"),
+                ("观察到宿主提交请求", "Observed a request from the host"),
+                NativeLocal,
+            ),
+            (
+                "turn.completed",
+                "session/prompt",
+                ("轮次完成", "Turn completed"),
+                (
+                    "stopReason = end_turn。有可关联的原生消息 ID 才投递",
+                    "stopReason = end_turn. Delivery requires a matching native message ID",
+                ),
+                NativeLocal,
+            ),
+            (
+                "turn.failed",
+                "session/prompt",
+                ("轮次失败", "Turn failed"),
+                (
+                    "该轮请求收到 JSON-RPC 错误",
+                    "Prompt request returns a JSON-RPC error",
+                ),
+                NativeLocal,
+            ),
+            (
+                "turn.cancel_requested",
+                "session/cancel",
+                ("请求取消轮次", "Turn cancellation requested"),
+                (
+                    "由宿主发出取消通知",
+                    "Cancellation notification from the host",
+                ),
+                NativeLocal,
+            ),
+            (
+                "turn.cancelled",
+                "session/prompt",
+                ("轮次取消", "Turn interrupted"),
+                ("stopReason = cancelled", "stopReason = cancelled"),
+                NativeLocal,
+            ),
+            (
+                "turn.refused",
+                "session/prompt",
+                ("轮次拒绝", "Turn refused"),
+                ("stopReason = refusal", "stopReason = refusal"),
+                LocalReplay,
+            ),
+            (
+                "turn.limited",
+                "session/prompt",
+                ("轮次达到上限", "Turn reached a limit"),
+                (
+                    "stopReason = max_tokens 或 max_turn_requests",
+                    "stopReason = max_tokens or max_turn_requests",
+                ),
+                LocalReplay,
+            ),
+            (
+                "model.configured",
+                "session/new / session/update · config_option_update",
+                ("会话模型配置", "Session model configured"),
+                (
+                    "Agent 提供当前模型选项",
+                    "Agent supplies the selected model option",
+                ),
+                NativeLocal,
+            ),
+            (
+                "model.output_observed",
+                "session/update · agent_message_chunk",
+                ("观察到回复输出", "Reply output observed"),
+                (
+                    "只记录首个输出信号",
+                    "Captures the first output signal only",
+                ),
+                NativeLocal,
+            ),
+            (
+                "tool.call_observed",
+                "session/update · tool_call / tool_call_update",
+                ("观察到工具调用", "Tool call observed"),
+                ("status = pending", "status = pending"),
+                NativeLocal,
+            ),
+            (
+                "tool.started",
+                "session/update · tool_call / tool_call_update",
+                ("工具开始", "Tool started"),
+                ("status = in_progress", "status = in_progress"),
+                NativeLocal,
+            ),
+            (
+                "tool.completed",
+                "session/update · tool_call / tool_call_update",
+                ("工具完成", "Tool completed"),
+                ("status = completed", "status = completed"),
+                NativeLocal,
+            ),
+            (
+                "tool.failed",
+                "session/update · tool_call / tool_call_update",
+                ("工具失败", "Tool failed"),
+                ("status = failed", "status = failed"),
+                tool_failure,
+            ),
+            (
+                "permission.requested",
+                "session/request_permission",
+                ("请求审批", "Permission requested"),
+                ("由原 ACP 宿主处理", "Handled by the ACP host"),
+                permission,
+            ),
+            (
+                "permission.responded",
+                "session/request_permission",
+                ("收到审批结果", "Permission response observed"),
+                (
+                    "只记录宿主返回的结果类型",
+                    "Captures only the host's outcome type",
+                ),
+                permission,
+            ),
+        ] {
+            result.push(row(client, Acp, action, native, name, condition, evidence));
+        }
+    }
+    for client in ["agy-cli", "copilot-cli"] {
         for (action, native, labels, condition) in [
             (
                 "session.started",

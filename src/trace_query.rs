@@ -74,7 +74,7 @@ fn connection(home: &Home) -> Result<Option<Connection>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let db = Connection::open_with_flags(&path, flags)?;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 4 {
+    if version < trace::SCHEMA_VERSION {
         let migration = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         migration.busy_timeout(Duration::from_millis(500))?;
         trace::ensure_schema(&migration)?;
@@ -311,8 +311,11 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         },
     )?;
     let mut rows = Vec::new();
-    let mut sources = db
-        .prepare("SELECT source FROM codex_terminal_sources WHERE event_id = ?1 ORDER BY source")?;
+    let mut sources = db.prepare(
+        "SELECT source FROM codex_terminal_sources WHERE event_id = ?1
+         UNION ALL SELECT source FROM opencode_terminal_sources WHERE event_id = ?1
+         ORDER BY source",
+    )?;
     let mut older = None;
     let mut has_older = false;
     for (index, row) in raw.enumerate() {
@@ -358,9 +361,23 @@ fn span_start(db: &Connection, scope: &Scope, event: &TraceEvent) -> Result<Opti
     let Some(turn) = event.turn_id.as_deref() else {
         return Ok(None);
     };
+    let acp_turn: Option<String> = if event.tool == "opencode" && event.kind == "turn.completed" {
+        db.query_row(
+            "SELECT local_turn_id FROM opencode_terminal_sources
+             WHERE event_id = ?1 AND source = 'acp-v1' AND local_turn_id IS NOT NULL",
+            [event.id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let turn = acp_turn.as_deref().unwrap_or(turn);
     let (kind, path, identifier) = match event.kind.as_str() {
-        "turn.completed" | "turn.failed" | "turn.cancelled" => ("turn.input", "$.turn_id", turn),
-        "tool.result_observed" => {
+        "turn.completed" | "turn.failed" | "turn.cancelled" | "turn.limited" | "turn.refused" => {
+            ("turn.input", "$.turn_id", turn)
+        }
+        "tool.result_observed" | "tool.completed" | "tool.failed" => {
             let Some(call) = event.call_id.as_deref() else {
                 return Ok(None);
             };

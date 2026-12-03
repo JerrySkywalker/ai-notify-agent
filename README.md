@@ -93,3 +93,15 @@ ai-notify-agent watch-opencode --api v2 --frontend desktop --endpoint http://127
 Choose the API version of the service and the frontend using it. For an authenticated service, pass its HTTP Basic password over standard input. Use `--username` for an OpenCode v1 service configured with a different Basic username. The watcher uses an explicitly selected connection, so label a service as a single frontend only when it is dedicated to that frontend.
 
 While the watcher is connected, AINotify records session, model and tool metadata. Trace records exclude prompts, tool arguments, tool output and responses. Capture and delivery rules are configured per frontend and event in the desktop workbench. Run the AINotify sender to deliver confirmed completions. Stop the watcher with Ctrl+C. It reconnects after a transport interruption and starts with new live events, so an interruption can leave gaps in the timeline.
+
+## Observe an OpenCode ACP session
+
+In your ACP client, set the agent command to the installed AINotify Agent and pass the OpenCode executable and its ordinary ACP arguments after `--`. For example, the full command for the standalone OpenCode runtime is:
+
+```sh
+ai-notify-agent observe-acp --frontend opencode-cli -- opencode acp
+```
+
+Use `opencode-desktop` only for a connection that uses the bundled Desktop runtime. The ACP client controls prompts, permissions and cancellation. AINotify forwards the protocol and saves event metadata on a separate worker. The desktop workbench lists these events under **Standard ACP v1**. Source rules apply to explicitly configured ACP connections.
+
+A successful prompt can notify when OpenCode supplies the native assistant message ID used by the plugin and event stream. A success without that identifier stays in the local trace. Prompts, reply text, tool arguments and results are excluded from the trace. If a frame exceeds the observation limit or the recorder falls behind, protocol forwarding continues and the tracker discards incomplete in-flight observations.

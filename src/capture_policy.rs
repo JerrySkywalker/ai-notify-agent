@@ -22,7 +22,7 @@ fn default_for(source: Source, action: &str) -> Decision {
         capture: true,
         notify: matches!(
             source,
-            Source::AppServer | Source::Rollout | Source::OpencodeStream
+            Source::AppServer | Source::Rollout | Source::OpencodeStream | Source::Acp
         ) && action == "turn.completed",
     }
 }
