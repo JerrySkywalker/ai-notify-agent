@@ -1,6 +1,6 @@
 {
   "identifier": "local",
-  "description": "Local AINotify settings and tray views",
-  "windows": ["main", "tray"],
+  "description": "Local AINotify settings, trace and tray views",
+  "windows": ["main", "trace", "tray"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

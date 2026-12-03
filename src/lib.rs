@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod opencode;
 pub mod queue;
 pub mod trace;
+pub mod trace_query;
 
 pub use config::{Config, Home};
 pub use hooks::Tool;

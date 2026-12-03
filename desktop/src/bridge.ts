@@ -8,6 +8,8 @@ export type Delivery = {
   id: string
   tool: string
   frontend: { id: string; label: string } | null
+  session_id?: string
+  turn_id?: string
   occurred_at_ms: number
   state: 'queued' | 'acknowledged' | 'rejected'
   acknowledged_at_ms: number | null
@@ -37,6 +39,19 @@ export type TraceEvent = {
   agent_id: string | null
   agent_type: string | null
   status: string | null
+  started_at: number | null
+}
+export type TraceScope = { client_id: string; session_id: string }
+export type TraceClient = { id: string; label: string }
+export type TraceSession = { id: string; first_at: number; last_at: number }
+type TraceCursor = { at: number; seq: number }
+export type TraceWindow = {
+  start: number; end: number; previous: number | null; next: number | null; revision: number;
+  rows: TraceEvent[]; older: TraceCursor | null; unchanged: boolean
+}
+export type TraceRequest = {
+  scope: TraceScope; minutes: number; end: number | null; group: string;
+  older: TraceCursor | null; known_revision: number | null
 }
 export type LifecycleBinding = { event: string; title: string; installed: boolean; background: boolean }
 type WriterCheck = { device_id: string; checked_at_ms: number }
@@ -64,8 +79,15 @@ let previewPage: Page | null = null
 
 export const bridge = {
   snapshot: async (): Promise<Snapshot> => native ? invoke('snapshot') : structuredClone(mock),
-  traceRecent: async (session?: string): Promise<TraceEvent[]> =>
-    native ? invoke('trace_recent', { session }) : [],
+  traceClients: async (): Promise<TraceClient[]> => native ? invoke('trace_clients') : [],
+  traceSessions: async (scope: TraceScope, search: string): Promise<{ rows: TraceSession[]; more: boolean }> =>
+    native ? invoke('trace_sessions', { scope, search }) : { rows: [], more: false },
+  traceWindow: (query: TraceRequest): Promise<TraceWindow> => invoke('trace_window', { query }),
+  traceTurnAnchor: (scope: TraceScope, turn: string): Promise<number | null> => invoke('trace_turn_anchor', { scope, turn }),
+  openTrace: async (): Promise<void> => {
+    if (native) return invoke('open_trace')
+    window.open('?trace', 'ainotify-trace', 'width=1040,height=650')
+  },
   codexLifecycleStatus: async (): Promise<LifecycleBinding[]> =>
     native ? invoke('codex_lifecycle_status') : [],
   hookStatus: async (): Promise<HookStatus[]> => native ? invoke('hook_status') : structuredClone(mockHooks),

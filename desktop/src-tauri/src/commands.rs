@@ -8,7 +8,7 @@ use ai_notify_agent::{
     codex_lifecycle::{self, Binding, CodexFrontend, Operation},
     config,
     hooks::{self, Action},
-    queue, trace,
+    queue, trace_query,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -111,15 +111,56 @@ pub struct ConnectionCheck {
 type Reply<T> = std::result::Result<T, String>;
 
 #[tauri::command]
-pub async fn trace_recent(
-    collector: State<'_, Collector>,
-    session: Option<String>,
-) -> Reply<Vec<trace::TraceEvent>> {
+pub async fn trace_clients(collector: State<'_, Collector>) -> Reply<Vec<trace_query::Client>> {
     let home = collector.home.clone();
-    tauri::async_runtime::spawn_blocking(move || trace::recent(&home, session.as_deref(), 500))
+    reply(
+        tauri::async_runtime::spawn_blocking(move || trace_query::clients(&home))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_sessions(
+    collector: State<'_, Collector>,
+    scope: trace_query::Scope,
+    search: String,
+) -> Reply<trace_query::Sessions> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || trace_query::sessions(&home, &scope, &search))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_window(
+    collector: State<'_, Collector>,
+    query: trace_query::WindowRequest,
+) -> Reply<trace_query::Window> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || trace_query::window(&home, &query))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_turn_anchor(
+    collector: State<'_, Collector>,
+    scope: trace_query::Scope,
+    turn: String,
+) -> Reply<Option<i64>> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || {
+            trace_query::turn_anchor(&home, &scope, &turn)
+        })
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?,
+    )
 }
 
 #[tauri::command]

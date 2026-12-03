@@ -98,6 +98,35 @@ async fn open_page(app: AppHandle, page: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_trace(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let window = if let Some(window) = app.get_webview_window("trace") {
+            window
+        } else {
+            let window = WebviewWindowBuilder::new(
+                &app,
+                "trace",
+                WebviewUrl::App("index.html?trace".into()),
+            )
+            .title("AINotify Trace")
+            .decorations(!cfg!(target_os = "windows"))
+            .inner_size(1010.0, 640.0)
+            .min_inner_size(460.0, 400.0)
+            .center()
+            .build()?;
+            #[cfg(target_os = "windows")]
+            window_chrome::enable_snap_hover(&window)?;
+            window
+        };
+        window.show()?;
+        window.set_focus()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn exit_app(app: AppHandle) {
     app.exit(0);
 }
@@ -321,7 +350,10 @@ fn run() -> Result<()> {
         .manage(Navigation::default())
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
-            commands::trace_recent,
+            commands::trace_clients,
+            commands::trace_sessions,
+            commands::trace_window,
+            commands::trace_turn_anchor,
             commands::codex_lifecycle_status,
             commands::hook_status,
             commands::change_hook,
@@ -333,6 +365,7 @@ fn run() -> Result<()> {
             commands::send_test,
             take_navigation,
             open_page,
+            open_trace,
             exit_app,
             close_tray,
             autostart_status,

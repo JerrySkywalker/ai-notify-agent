@@ -72,6 +72,10 @@ pub struct DeliveryRecord {
     pub id: Uuid,
     pub tool: String,
     pub frontend: Option<Frontend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     pub occurred_at_ms: i64,
     pub state: DeliveryState,
     pub acknowledged_at_ms: Option<i64>,
@@ -84,6 +88,8 @@ impl DeliveryRecord {
             id: event.id,
             tool: event.tool,
             frontend: event.frontend,
+            session_id: event.session_id,
+            turn_id: event.turn_id,
             occurred_at_ms: event.occurred_at_ms,
             state: DeliveryState::Queued,
             acknowledged_at_ms: None,

@@ -13,7 +13,7 @@ use crate::{
     Home, codex_rollout,
     config::{atomic_write, private_dir},
     hooks::Frontend,
-    queue,
+    queue, trace_query,
 };
 
 #[derive(Deserialize)]
@@ -74,7 +74,7 @@ pub struct TraceEvent {
     pub status: Option<String>,
 }
 
-fn store_path(home: &Home) -> PathBuf {
+pub(crate) fn store_path(home: &Home) -> PathBuf {
     home.0.join("trace-v1").join("events.sqlite3")
 }
 
@@ -86,26 +86,36 @@ pub(crate) fn prepare(home: &Home) -> Result<()> {
     ensure_schema(&db)
 }
 
-fn ensure_schema(db: &Connection) -> Result<()> {
+const INITIAL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
+CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
+    event_id TEXT PRIMARY KEY REFERENCES events(id)
+);";
+
+pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 3 {
+        return Ok(());
+    }
+    let transaction =
+        rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let version: u32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version < 1 {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY,
-                id TEXT NOT NULL UNIQUE,
-                session_id TEXT NOT NULL,
-                payload TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
-            CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
-                event_id TEXT PRIMARY KEY REFERENCES events(id)
-            );",
-        )?;
+        transaction.execute_batch(INITIAL_SCHEMA)?;
     }
     if version < 2 {
-        codex_rollout::prepare(db)?;
-        db.pragma_update(None, "user_version", 2)?;
+        codex_rollout::prepare(&transaction)?;
     }
+    if version < 3 {
+        trace_query::prepare(&transaction)?;
+        transaction.pragma_update(None, "user_version", 3)?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -358,18 +368,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_owned());
         let frontend = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
-        record_codex_terminal(
-            &home,
-            frontend.clone(),
-            &br#"{"method":"turn/completed","params":{"threadId":"existing","turn":{"id":"prior","status":"completed"}}}"#[..],
-        )
-        .unwrap();
         {
-            let db = Connection::open(store_path(&home)).unwrap();
-            db.execute_batch(
-                "DROP TABLE codex_rollout_candidates;
-                 DROP TABLE codex_rollout_roots;
-                 PRAGMA user_version = 1;",
+            let path = store_path(&home);
+            private_dir(path.parent().unwrap()).unwrap();
+            let db = Connection::open(path).unwrap();
+            db.execute_batch(INITIAL_SCHEMA).unwrap();
+            db.pragma_update(None, "user_version", 1).unwrap();
+            store_terminal(
+                &db,
+                frontend.clone(),
+                "existing",
+                "prior",
+                "completed",
+                "fixture",
+                "turn/completed",
             )
             .unwrap();
         }
@@ -384,7 +396,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema, 2);
+        assert_eq!(schema, 3);
         assert_eq!(outstanding, 1);
         assert_eq!(
             recent(&home, Some("existing"), 1).unwrap()[0]

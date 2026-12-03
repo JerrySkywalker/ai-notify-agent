@@ -1,28 +1,30 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { bridge, type TraceEvent } from './bridge'
+  import { onMount, untrack } from 'svelte'
+  import { bridge, type TraceClient, type TraceEvent, type TraceSession, type TraceWindow } from './bridge'
+  import { readTraceView, saveTraceView, viewKey, type TraceView } from './trace-view'
 
-  let { chinese }: { chinese: boolean } = $props()
-  let rows = $state<TraceEvent[]>([])
-  let client = $state('')
-  let session = $state('')
-  let range = $state('15')
-  let group = $state('')
-  let layout = $state<'list' | 'time'>('list')
+  let { chinese, detached = false }: { chinese: boolean; detached?: boolean } = $props()
+  const view = $state(readTraceView())
+  let clients = $state<TraceClient[]>([])
+  let sessions = $state<TraceSession[]>([])
+  let moreSessions = $state(false)
+  let search = $state('')
+  let searchOpen = $state(false)
+  let result = $state<TraceWindow>()
   let selected = $state('')
   let inspectorOpen = $state(false)
   let failure = $state('')
-  let busy = false
-  const clientId = (event: TraceEvent) => event.frontend?.id ?? event.tool
-  const time = (value: number) => new Date(value).toLocaleTimeString(chinese ? 'zh-CN' : 'en-GB', { hour12: false })
-  const clients = $derived([...new Map(rows.map(event => [clientId(event), event.frontend?.label ?? event.tool]))])
-  const sessions = $derived([...new Set(rows.filter(event => clientId(event) === client).map(event => event.session_id))])
-  const inSession = $derived(rows.filter(event => clientId(event) === client && event.session_id === session))
-  const end = $derived(inSession[0]?.observed_at_ms ?? 0)
-  const start = $derived(range === 'all' ? inSession.at(-1)?.observed_at_ms ?? end : end - Number(range) * 60_000)
-  const visible = $derived(inSession.filter(event => event.observed_at_ms >= start && (!group || event.kind.startsWith(group + '.'))))
+  let loading = $state(false)
+  let appended = $state(false)
+  let windowRequest = 0
+  let sessionRequest = 0
+  let alive = false
+  const time = (value: number, date = false) => new Date(value).toLocaleString(chinese ? 'zh-CN' : 'en-GB', {
+    hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
+    ...(date ? { month: 'short', day: 'numeric' } : {}),
+  })
+  const visible = $derived(result?.rows ?? [])
   const inspected = $derived(visible.find(event => event.id === selected))
-  const scope = new Map<string, string>()
   const labels: Record<string, [string, string]> = {
     'session.started': ['会话开始', 'Session started'],
     'session.resumed': ['会话恢复', 'Session resumed'],
@@ -44,101 +46,230 @@
   }
   const eventLabel = (event: TraceEvent) => labels[event.kind]?.[chinese ? 0 : 1] ?? event.kind
 
-  function choose(next: string) {
-    client = next
-    const available = [...new Set(rows.filter(event => clientId(event) === next).map(event => event.session_id))]
-    session = available.find(value => value === scope.get(next)) ?? available[0] ?? ''
-    selected = ''
-    inspectorOpen = false
+  function useView(next: TraceView) {
+    view.scope.client_id = next.scope.client_id
+    view.scope.session_id = next.scope.session_id
+    view.minutes = next.minutes
+    view.group = next.group
+    view.end = next.end
+    view.layout = next.layout
+    view.remembered = next.remembered
+  }
+  function apply(next: TraceView) {
+    saveTraceView(next)
+    useView(next)
+  }
+  function chooseClient(client: string) {
+    search = ''
+    sessions = []
+    apply({ ...view, scope: { client_id: client, session_id: view.remembered[client] ?? '' }, end: null })
+  }
+  function chooseSession(session: string) {
+    apply({ ...view, scope: { ...view.scope, session_id: session }, end: null, remembered: { ...view.remembered, [view.scope.client_id]: session } })
   }
 
-  async function refresh() {
-    if (busy) return
-    busy = true
-    try {
-      rows = await bridge.traceRecent()
-      if (rows.length && !clients.some(([id]) => id === client)) choose(clientId(rows[0]))
-      if (session && !sessions.includes(session)) choose(client)
-      failure = ''
-    } catch (error) {
-      failure = String(error)
-    } finally {
-      busy = false
+  function changeWindow(end: number | null) {
+    if (view.end === end && appended) {
+      appended = false
+      result = undefined
+      void loadWindow()
+    } else {
+      apply({ ...view, end })
     }
   }
 
+  function position(value: number) {
+    if (!result) return 0
+    return Math.max(0, Math.min(100, 100 * (value - result.start) / (result.end - result.start)))
+  }
+
+  function duration(event: TraceEvent) {
+    if (event.started_at == null) return ''
+    const elapsed = event.observed_at_ms - event.started_at
+    return elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(1)} s`
+  }
+
+  async function loadClients() {
+    try {
+      const list = await bridge.traceClients()
+      if (!alive) return
+      if (JSON.stringify(clients) !== JSON.stringify(list)) clients = list
+      if (list.length && !list.some(item => item.id === view.scope.client_id)) chooseClient(list[0].id)
+    } catch (error) {
+      if (alive) failure = String(error)
+    }
+  }
+
+  async function loadSessions() {
+    const request = ++sessionRequest
+    const scope = $state.snapshot(view.scope)
+    if (!scope.client_id) {
+      sessions = []
+      moreSessions = false
+      return
+    }
+    try {
+      const list = await bridge.traceSessions(scope, search.trim())
+      if (!alive || request !== sessionRequest) return
+      if (JSON.stringify(sessions) !== JSON.stringify(list.rows)) sessions = list.rows
+      moreSessions = list.more
+      if (!search && list.rows.length && !list.rows.some(item => item.id === scope.session_id)) {
+        chooseSession(list.rows[0].id)
+      }
+    } catch (error) {
+      if (alive && request === sessionRequest) failure = String(error)
+    }
+  }
+
+  async function loadWindow(append = false) {
+    const request = ++windowRequest
+    if (!view.scope.session_id) {
+      loading = false
+      return
+    }
+    const prior = result
+    if (append && !prior?.older) return
+    loading = true
+    try {
+      const response = await bridge.traceWindow({
+        scope: $state.snapshot(view.scope), minutes: view.minutes, group: view.group,
+        end: append ? prior?.end ?? null : view.end,
+        older: append ? prior?.older ?? null : null, known_revision: append ? null : prior?.revision ?? null,
+      })
+      if (!alive || request !== windowRequest) return
+      if (!response.unchanged) {
+        if (append && prior) response.rows = [...prior.rows, ...response.rows]
+        result = response
+        appended = append
+      }
+      failure = ''
+    } catch (error) {
+      if (alive && request === windowRequest) failure = String(error)
+    } finally {
+      if (alive && request === windowRequest) loading = false
+    }
+  }
+
+  $effect(() => {
+    void [view.scope.client_id, view.scope.session_id, search]
+    untrack(() => { void loadSessions() })
+  })
+  $effect(() => {
+    void [view.scope.client_id, view.scope.session_id, view.minutes, view.group, view.end]
+    selected = ''
+    inspectorOpen = false
+    appended = false
+    result = undefined
+    untrack(() => { void loadWindow() })
+  })
+
   onMount(() => {
-    void refresh()
-    const timer = window.setInterval(refresh, 2000)
-    return () => window.clearInterval(timer)
+    alive = true
+    void loadClients()
+    const sync = (event: StorageEvent) => {
+      if (event.key !== viewKey) return
+      const next = readTraceView(event.newValue)
+      if (next.scope.client_id !== view.scope.client_id) { sessions = []; search = '' }
+      useView(next)
+    }
+    window.addEventListener('storage', sync)
+    const events = window.setInterval(() => {
+      if (!loading && !appended && view.end === null) void loadWindow()
+    }, 1500)
+    const directory = window.setInterval(() => { void loadClients(); void loadSessions() }, 6500)
+    return () => {
+      alive = false
+      window.clearInterval(events)
+      window.clearInterval(directory)
+      window.removeEventListener('storage', sync)
+    }
   })
 </script>
 
 <section class="trace-workbench" aria-label={chinese ? '会话轨迹' : 'Session trace'}>
   <div class="selectors">
     <label>{chinese ? '客户端' : 'Client'}
-      <select value={client} onchange={event => choose(event.currentTarget.value)} disabled={!clients.length}>
+      <select aria-label={chinese ? '客户端' : 'Client'} value={view.scope.client_id} onchange={event => chooseClient(event.currentTarget.value)} disabled={!clients.length}>
         {#if !clients.length}<option value="">—</option>{/if}
-        {#each clients as [id, label] (id)}<option value={id}>{label}</option>{/each}
+        {#each clients as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
       </select>
     </label>
     <label>{chinese ? '会话' : 'Session'}
-      <select value={session} disabled={!sessions.length} onchange={event => {
-        session = event.currentTarget.value
-        scope.set(client, session)
-        selected = ''
-        inspectorOpen = false
-      }}>
+      <select aria-label={chinese ? '会话' : 'Session'} value={view.scope.session_id} disabled={!sessions.length} onchange={event => chooseSession(event.currentTarget.value)}>
         {#if !sessions.length}<option value="">—</option>{/if}
-        {#each sessions as item (item)}<option value={item}>{item}</option>{/each}
+        {#each sessions as item (item.id)}<option value={item.id}>{time(item.last_at, true)} · {item.id}</option>{/each}
       </select>
     </label>
+    <button class="subtle" type="button" aria-expanded={searchOpen} aria-controls="trace-session-search" onclick={() => {
+      searchOpen = !searchOpen
+      if (!searchOpen) search = ''
+    }}>{chinese ? '搜索会话' : 'Find session'}</button>
+  </div>
+  <div id="trace-session-search" hidden={!searchOpen}>
+    <label>{chinese ? '会话 ID' : 'Session ID'} <input type="search" maxlength="128" bind:value={search} /></label>
+    {#if moreSessions}<small>{chinese ? '已列出最近 60 个匹配项，可输入会话 ID 缩小范围。' : 'Showing the 60 latest matches. Narrow by session ID.'}</small>{/if}
   </div>
 
   <div class="trace-tools">
     <div class="filters">
       <label>{chinese ? '时间' : 'Time'}
-        <select bind:value={range}>
-          <option value="5">{chinese ? '5 分钟窗口' : '5 minutes'}</option>
-          <option value="15">{chinese ? '15 分钟窗口' : '15 minutes'}</option>
-          <option value="60">{chinese ? '60 分钟窗口' : '60 minutes'}</option>
-          <option value="all">{chinese ? '已载入事件' : 'Loaded events'}</option>
+        <select aria-label={chinese ? '时间' : 'Time'} value={view.minutes} onchange={event => apply({ ...view, minutes: Number(event.currentTarget.value) })}>
+          {#each [5, 15, 30, 60] as minutes (minutes)}
+            <option value={minutes}>{chinese ? `${minutes} 分钟` : `${minutes} minutes`}</option>
+          {/each}
         </select>
       </label>
       <label>{chinese ? '事件' : 'Event'}
-        <select bind:value={group}>
+        <select aria-label={chinese ? '事件' : 'Event'} value={view.group} onchange={event => apply({ ...view, group: event.currentTarget.value })}>
           <option value="">{chinese ? '全部事件' : 'All events'}</option>
           <option value="turn">{chinese ? '轮次' : 'Turns'}</option>
           <option value="model">{chinese ? '模型' : 'Models'}</option>
           <option value="tool">{chinese ? '工具' : 'Tools'}</option>
           <option value="permission">{chinese ? '审批' : 'Approval'}</option>
+          <option value="context">{chinese ? '上下文' : 'Context'}</option>
+          <option value="subagent">{chinese ? '子代理' : 'Subagents'}</option>
+          <option value="session">{chinese ? '会话' : 'Session'}</option>
         </select>
       </label>
     </div>
     <div class="views" role="group" aria-label={chinese ? '轨迹视图' : 'Trace layout'}>
-      <button type="button" class="subtle" aria-pressed={layout === 'list'} onclick={() => layout = 'list'}>{chinese ? '纵向流水' : 'Event list'}</button>
-      <button type="button" class="subtle" aria-pressed={layout === 'time'} onclick={() => layout = 'time'}>{chinese ? '横向时间线' : 'Timeline'}</button>
+      <button type="button" class="subtle" aria-pressed={view.layout === 'list'} onclick={() => apply({ ...view, layout: 'list' })}>{chinese ? '纵向流水' : 'Event list'}</button>
+      <button type="button" class="subtle" aria-pressed={view.layout === 'time'} onclick={() => apply({ ...view, layout: 'time' })}>{chinese ? '横向时间线' : 'Timeline'}</button>
+      {#if !detached}
+        <button type="button" class="subtle" onclick={() => void bridge.openTrace().catch(error => { failure = String(error) })}>{chinese ? '独立窗口 ↗' : 'Open window ↗'}</button>
+      {/if}
     </div>
+  </div>
+  <div class="window-tools">
+    <button type="button" class="subtle" disabled={result?.previous == null} aria-label={chinese ? '上一时间窗' : 'Previous window'} onclick={() => changeWindow(result?.previous ?? null)}>‹</button>
+    <small>{result?.end ? `${time(result.start, true)} – ${time(result.end, true)}` : '—'}</small>
+    <button type="button" class="subtle" disabled={result?.next == null} aria-label={chinese ? '下一时间窗' : 'Next window'} onclick={() => changeWindow(result?.next ?? null)}>›</button>
+    <button type="button" class="subtle" aria-pressed={view.end === null && !appended} onclick={() => changeWindow(null)}>{chinese ? '跟随最新' : 'Follow latest'}</button>
   </div>
   {#if failure}<p class="feedback error" role="alert">{failure}</p>{/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard access to both scrollbar axes.) -->
   <div class="trace-events surface" role="region" aria-label={chinese ? '执行记录' : 'Execution events'} tabindex="0">
     {#if visible.length === 0}
-      <p class="empty">{chinese ? '当前范围暂无轨迹事件。' : 'No trace events in this range.'}</p>
+      <p class="empty">{loading ? (chinese ? '读取轨迹…' : 'Loading trace…') : (chinese ? '当前范围暂无轨迹事件。' : 'No trace events in this range.')}</p>
     {:else}
-      <div class:timeline={layout === 'time'}>
+      <div class:timeline={view.layout === 'time'}>
         {#each visible as event (event.id)}
           <button type="button" class="trace-event" aria-pressed={selected === event.id} onclick={() => selected = event.id}>
             <time>{time(event.observed_at_ms)}</time>
-            <span><strong>{eventLabel(event)}</strong><small>{[event.native_event, event.model || event.tool_name].filter(Boolean).join(' · ')}</small></span>
-            {#if layout === 'time'}
+            <span><strong>{eventLabel(event)}</strong><small>{[event.native_event, event.model, event.tool_name, duration(event)].filter(Boolean).join(' · ')}</small></span>
+            {#if view.layout === 'time'}
               <span class="axis" aria-hidden="true">
-                <i style:left={((event.observed_at_ms - start) / Math.max(1, end - start)) * 100 + '%'}></i>
+                {#if event.started_at != null}
+                  <i class="span" style:left={position(event.started_at) + '%'} style:width={position(event.observed_at_ms) - position(event.started_at) + '%'}></i>
+                {:else}
+                  <i style:left={position(event.observed_at_ms) + '%'}></i>
+                {/if}
               </span>
             {/if}
           </button>
         {/each}
       </div>
+      {#if result?.older}<button type="button" class="subtle more-events" disabled={loading} onclick={() => loadWindow(true)}>{chinese ? '载入窗内较早事件' : 'Load older events in window'}</button>{/if}
     {/if}
   </div>
 
@@ -155,6 +286,12 @@
         <dl>
           <dt>{chinese ? '来源' : 'Source'}</dt><dd>{inspected.source ?? inspected.tool}</dd>
           <dt>{chinese ? '原生事件' : 'Native event'}</dt><dd><code>{inspected.native_event}</code></dd>
+          <dt>{chinese ? '观测时间' : 'Observed at'}</dt><dd>{time(inspected.observed_at_ms, true)}</dd>
+          {#if inspected.model}<dt>{chinese ? '模型' : 'Model'}</dt><dd>{inspected.model}</dd>{/if}
+          {#if inspected.tool_name}<dt>{chinese ? '工具' : 'Tool'}</dt><dd>{inspected.tool_name}</dd>{/if}
+          {#if inspected.call_id}<dt>{chinese ? '调用 ID' : 'Call ID'}</dt><dd><code>{inspected.call_id}</code></dd>{/if}
+          {#if inspected.agent_id}<dt>{chinese ? '子代理' : 'Subagent'}</dt><dd><code>{inspected.agent_id}</code></dd>{/if}
+          {#if inspected.started_at != null}<dt>{chinese ? '观测耗时' : 'Observed duration'}</dt><dd>{duration(inspected)}</dd>{/if}
           <dt>{chinese ? '轮次' : 'Turn'}</dt><dd><code>{inspected.turn_id ?? '—'}</code></dd>
           <dt>{chinese ? '状态' : 'Status'}</dt><dd>{inspected.status ?? '—'}</dd>
         </dl>
@@ -167,12 +304,13 @@
 
 <style>
   .trace-workbench { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 5px; }
-  .selectors, .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
-  .trace-tools, .views { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .selectors, .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: 5px; }
+  .selectors { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto; }
+  .trace-tools, .views, .window-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
   .filters { flex: 1 1 232px; }
   label { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 4px; font-size: 12px; }
-  select { min-width: 0; border: 1px solid var(--border); border-radius: 5px; color: var(--text); background: var(--surface); padding: 3px; font-size: 12px; }
-  .views button, .inspector-bar button { font-size: 12px; }
+  select, input { min-width: 0; border: 1px solid var(--border); border-radius: 5px; color: var(--text); background: var(--surface); padding: 3px; font-size: 12px; }
+  .trace-workbench .subtle { min-height: 23px; font-size: 12px; }
   button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
   .trace-events { flex: 1; min-height: 35px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain; }
   .timeline { min-width: 520px; }
@@ -184,6 +322,8 @@
   .trace-event strong { font-size: 12px; }
   .axis { position: relative; display: block; height: 12px; margin-inline: 6px; border-bottom: 1px solid var(--border); }
   .axis i { position: absolute; top: 3px; height: 6px; width: 6px; background: var(--accent); border-radius: 50%; }
+  .axis i.span { min-width: 4px; border-radius: 3px; }
+  .more-events { margin: 7px; padding: 0 8px; }
   .trace-inspector { border-top: 1px solid var(--border); }
   .inspector-bar { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: center; gap: 6px; }
   .inspector-bar small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }

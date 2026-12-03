@@ -1,0 +1,519 @@
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Home,
+    trace::{self, TraceEvent},
+};
+
+const SESSION_PAGE: i64 = 60;
+const EVENT_PAGE: i64 = 160;
+
+pub(crate) fn prepare(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE events ADD COLUMN client_id TEXT GENERATED ALWAYS AS (
+            coalesce(json_extract(payload, '$.frontend.id'), json_extract(payload, '$.tool'))
+        ) VIRTUAL;
+        ALTER TABLE events ADD COLUMN seen_at INTEGER GENERATED ALWAYS AS (
+            json_extract(payload, '$.observed_at_ms')
+        ) VIRTUAL;
+        ALTER TABLE events ADD COLUMN kind TEXT GENERATED ALWAYS AS (
+            json_extract(payload, '$.kind')
+        ) VIRTUAL;
+        CREATE INDEX trace_time ON events (client_id, session_id, seen_at DESC, seq DESC);
+        CREATE INDEX trace_kind ON events (client_id, session_id, kind, seen_at DESC, seq DESC);
+        CREATE TABLE trace_sessions (
+            client_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            first_at INTEGER NOT NULL,
+            last_at INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            PRIMARY KEY(client_id, session_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX trace_session_recency ON trace_sessions (client_id, last_at DESC, session_id);
+        INSERT INTO trace_sessions
+          SELECT client_id, session_id,
+            coalesce(json_extract(payload, '$.frontend.label'), json_extract(payload, '$.tool')),
+            min(seen_at), max(seen_at), max(seq)
+          FROM events GROUP BY client_id, session_id;
+        CREATE TRIGGER trace_session_insert AFTER INSERT ON events BEGIN
+          INSERT INTO trace_sessions VALUES(
+            new.client_id, new.session_id,
+            coalesce(json_extract(new.payload, '$.frontend.label'), json_extract(new.payload, '$.tool')),
+            new.seen_at, new.seen_at, new.seq)
+          ON CONFLICT(client_id, session_id) DO UPDATE SET
+            label = excluded.label,
+            first_at = min(trace_sessions.first_at, excluded.first_at),
+            last_at = max(trace_sessions.last_at, excluded.last_at),
+            revision = max(trace_sessions.revision, excluded.revision);
+        END;",
+    )?;
+    Ok(())
+}
+
+fn connection(home: &Home) -> Result<Option<Connection>> {
+    let path = trace::store_path(home);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = Connection::open_with_flags(&path, flags)?;
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 3 {
+        let migration = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        migration.busy_timeout(Duration::from_millis(500))?;
+        trace::ensure_schema(&migration)?;
+    }
+    Ok(Some(db))
+}
+
+#[derive(Serialize)]
+pub struct Client {
+    pub id: String,
+    pub label: String,
+}
+
+pub fn clients(home: &Home) -> Result<Vec<Client>> {
+    let Some(db) = connection(home)? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = db.prepare(
+        "SELECT client_id, label, max(last_at) AS newest
+         FROM trace_sessions GROUP BY client_id ORDER BY newest DESC, client_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(Client {
+            id: row.get(0)?,
+            label: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Clone, Serialize)]
+pub struct Session {
+    pub id: String,
+    pub first_at: i64,
+    pub last_at: i64,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Scope {
+    pub client_id: String,
+    pub session_id: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct Sessions {
+    pub rows: Vec<Session>,
+    pub more: bool,
+}
+
+pub fn sessions(home: &Home, scope: &Scope, search: &str) -> Result<Sessions> {
+    let Some(db) = connection(home)? else {
+        return Ok(Sessions::default());
+    };
+    ensure!(search.len() <= 512, "session search is too long");
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok(Session {
+            id: row.get(0)?,
+            first_at: row.get(1)?,
+            last_at: row.get(2)?,
+        })
+    };
+    let mut statement = db.prepare(
+        "SELECT session_id, first_at, last_at FROM trace_sessions
+         WHERE client_id = ?1 AND instr(lower(session_id), lower(?2)) > 0
+         ORDER BY last_at DESC, session_id LIMIT ?3",
+    )?;
+    let rows = statement.query_map(params![scope.client_id, search, SESSION_PAGE + 1], read)?;
+    let mut rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+    let more = rows.len() as i64 > SESSION_PAGE;
+    if more {
+        rows.pop();
+    }
+    if !scope.session_id.is_empty() && rows.iter().all(|row| row.id != scope.session_id) {
+        let pinned = db
+            .query_row(
+                "SELECT session_id, first_at, last_at FROM trace_sessions
+             WHERE client_id = ?1 AND session_id = ?2",
+                params![scope.client_id, scope.session_id],
+                read,
+            )
+            .optional()?;
+        rows.extend(pinned);
+    }
+    Ok(Sessions { rows, more })
+}
+
+pub fn turn_anchor(home: &Home, scope: &Scope, turn: &str) -> Result<Option<i64>> {
+    let Some(db) = connection(home)? else {
+        return Ok(None);
+    };
+    let at = db
+        .query_row(
+            "SELECT seen_at FROM events
+         WHERE client_id = ?1 AND session_id = ?2 AND json_extract(payload, '$.turn_id') = ?3
+           AND kind IN ('turn.completed', 'turn.failed', 'turn.cancelled', 'turn.input')
+         ORDER BY (kind = 'turn.input'), seen_at DESC, seq DESC LIMIT 1",
+            params![scope.client_id, scope.session_id, turn],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(at)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Cursor {
+    at: i64,
+    seq: i64,
+}
+
+#[derive(Deserialize)]
+pub struct WindowRequest {
+    scope: Scope,
+    minutes: u32,
+    end: Option<i64>,
+    group: Option<String>,
+    older: Option<Cursor>,
+    known_revision: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    #[serde(flatten)]
+    event: TraceEvent,
+    started_at: Option<i64>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Window {
+    pub start: i64,
+    pub end: i64,
+    pub previous: Option<i64>,
+    pub next: Option<i64>,
+    pub revision: i64,
+    pub rows: Vec<Entry>,
+    pub older: Option<Cursor>,
+    pub unchanged: bool,
+}
+
+pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
+    ensure!(
+        matches!(query.minutes, 5 | 15 | 30 | 60),
+        "unsupported trace window"
+    );
+    let Some(mut db) = connection(home)? else {
+        return Ok(Window::default());
+    };
+    let db = db.transaction()?;
+    let bounds = db
+        .query_row(
+            "SELECT first_at, last_at, revision FROM trace_sessions
+         WHERE client_id = ?1 AND session_id = ?2",
+            params![query.scope.client_id, query.scope.session_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((first, latest, revision)) = bounds else {
+        return Ok(Window::default());
+    };
+    if query.end.is_none() && query.older.is_none() && query.known_revision == Some(revision) {
+        return Ok(Window {
+            unchanged: true,
+            revision,
+            ..Window::default()
+        });
+    }
+    let period = i64::from(query.minutes) * 60_000;
+    let end = query
+        .end
+        .unwrap_or(latest)
+        .clamp(first, latest.saturating_add(period - 1));
+    let start = end - period;
+    let previous = if first <= start {
+        let event: i64 = db.query_row(
+            "SELECT max(seen_at) FROM events
+             WHERE client_id = ?1 AND session_id = ?2 AND seen_at <= ?3",
+            params![query.scope.client_id, query.scope.session_id, start],
+            |row| row.get(0),
+        )?;
+        let windows = (end - event) / period;
+        Some(end - windows * period)
+    } else {
+        None
+    };
+    let next = if end < latest {
+        let next_event: i64 = db.query_row(
+            "SELECT min(seen_at) FROM events
+             WHERE client_id = ?1 AND session_id = ?2 AND seen_at > ?3",
+            params![query.scope.client_id, query.scope.session_id, end],
+            |row| row.get(0),
+        )?;
+        let windows = (next_event - end - 1) / period + 1;
+        Some(end + windows * period)
+    } else {
+        None
+    };
+    let mut statement = db.prepare(
+        "SELECT seq, seen_at, payload FROM events
+         WHERE client_id = ?1 AND session_id = ?2 AND seen_at > ?3 AND seen_at <= ?4
+           AND (?5 IS NULL OR kind >= ?5 || '.' AND kind < ?5 || '/')
+           AND (seen_at, seq) < (?6, ?7)
+         ORDER BY seen_at DESC, seq DESC LIMIT ?8",
+    )?;
+    let group = query.group.as_deref().filter(|value| !value.is_empty());
+    let cursor = query.older.clone().unwrap_or(Cursor {
+        at: i64::MAX,
+        seq: i64::MAX,
+    });
+    let raw = statement.query_map(
+        params![
+            query.scope.client_id,
+            query.scope.session_id,
+            start,
+            end,
+            group,
+            cursor.at,
+            cursor.seq,
+            EVENT_PAGE + 1,
+        ],
+        |row| {
+            Ok((
+                Cursor {
+                    seq: row.get(0)?,
+                    at: row.get(1)?,
+                },
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let mut rows = Vec::new();
+    let mut older = None;
+    let mut has_older = false;
+    for (index, row) in raw.enumerate() {
+        let (cursor, value) = row?;
+        if index == EVENT_PAGE as usize {
+            has_older = true;
+            break;
+        }
+        let event: TraceEvent = serde_json::from_str(&value)?;
+        let started_at = span_start(&db, &query.scope, &event)?;
+        rows.push(Entry { event, started_at });
+        older = Some(cursor);
+    }
+    if !has_older {
+        older = None;
+    }
+    Ok(Window {
+        start,
+        end,
+        previous,
+        next,
+        revision,
+        rows,
+        older,
+        unchanged: false,
+    })
+}
+
+fn span_start(db: &Connection, scope: &Scope, event: &TraceEvent) -> Result<Option<i64>> {
+    let Some(turn) = event.turn_id.as_deref() else {
+        return Ok(None);
+    };
+    let (kind, path, identifier) = match event.kind.as_str() {
+        "turn.completed" | "turn.failed" | "turn.cancelled" => ("turn.input", "$.turn_id", turn),
+        "tool.result_observed" => {
+            let Some(call) = event.call_id.as_deref() else {
+                return Ok(None);
+            };
+            ("tool.started", "$.call_id", call)
+        }
+        "subagent.completed" => {
+            let Some(agent) = event.agent_id.as_deref() else {
+                return Ok(None);
+            };
+            ("subagent.started", "$.agent_id", agent)
+        }
+        _ => return Ok(None),
+    };
+    let start = db
+        .query_row(
+            "SELECT min(seen_at) FROM events WHERE client_id = ?1 AND session_id = ?2
+           AND kind = ?3 AND seen_at <= ?4 AND json_extract(payload, '$.turn_id') = ?5
+           AND json_extract(payload, ?6) = ?7 HAVING count(*) = 1",
+            params![
+                scope.client_id,
+                scope.session_id,
+                kind,
+                event.observed_at_ms,
+                turn,
+                path,
+                identifier
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn event(
+        db: &Connection,
+        client: &str,
+        session: &str,
+        at: i64,
+        kind: &str,
+        call: Option<&str>,
+    ) {
+        let id = Uuid::new_v4().to_string();
+        let payload = json!({
+            "schema_version": 1, "id": id, "tool": "codex", "frontend": {"id": client, "label": client},
+            "kind": kind, "native_event": "fixture", "observed_at_ms": at, "session_id": session,
+            "turn_id": "one", "call_id": call,
+        });
+        db.execute(
+            "INSERT INTO events (id, session_id, payload) VALUES (?1, ?2, ?3)",
+            params![id, session, payload.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn queries_old_sessions_by_client_and_pages_equal_times_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        trace::prepare(&home).unwrap();
+        let mut db = Connection::open(trace::store_path(&home)).unwrap();
+        let tx = db.transaction().unwrap();
+        event(&tx, "codex-cli", "old-session", 1_000, "turn.input", None);
+        event(
+            &tx,
+            "codex-cli",
+            "old-session",
+            3_590_000,
+            "tool.started",
+            Some("exact"),
+        );
+        event(
+            &tx,
+            "codex-cli",
+            "old-session",
+            3_600_000,
+            "tool.result_observed",
+            Some("exact"),
+        );
+        event(
+            &tx,
+            "codex-cli",
+            "old-session",
+            3_600_000,
+            "tool.result_observed",
+            Some("unmatched"),
+        );
+        for _ in 0..170 {
+            event(
+                &tx,
+                "codex-cli",
+                "old-session",
+                3_600_000,
+                "turn.completed",
+                None,
+            );
+        }
+        for index in 0..600 {
+            event(
+                &tx,
+                "codex-desktop",
+                "old-session",
+                3_800_000 + index,
+                "turn.input",
+                None,
+            );
+        }
+        for index in 0..70 {
+            event(
+                &tx,
+                "codex-cli",
+                &format!("new-{index}"),
+                4_000_000 + index,
+                "turn.input",
+                None,
+            );
+        }
+        tx.commit().unwrap();
+        assert_eq!(clients(&home).unwrap().len(), 2);
+        let scope = Scope {
+            client_id: "codex-cli".into(),
+            session_id: "old-session".into(),
+        };
+        let unfiltered = sessions(&home, &scope, "").unwrap();
+        assert!(unfiltered.more);
+        assert_eq!(unfiltered.rows.last().unwrap().id, "old-session");
+        let matches = sessions(&home, &scope, "OLD-").unwrap();
+        assert_eq!(matches.rows.len(), 1);
+        let mut query = WindowRequest {
+            scope,
+            minutes: 15,
+            end: None,
+            group: None,
+            older: None,
+            known_revision: None,
+        };
+        let first = window(&home, &query).unwrap();
+        assert_eq!(
+            turn_anchor(&home, &query.scope, "one").unwrap(),
+            Some(3_600_000)
+        );
+        assert_eq!(turn_anchor(&home, &query.scope, "different").unwrap(), None);
+        assert_eq!(first.end, 3_600_000);
+        assert_eq!(first.rows.len(), 160);
+        assert_eq!(first.previous, Some(900_000));
+        query.older = first.older;
+        let next = window(&home, &query).unwrap();
+        assert_eq!(next.rows.len(), 13);
+        assert!(next.older.is_none());
+        assert!(next.rows.iter().all(|row| {
+            first
+                .rows
+                .iter()
+                .all(|prior| prior.event.id != row.event.id)
+        }));
+        query.older = None;
+        query.known_revision = Some(first.revision);
+        assert!(window(&home, &query).unwrap().unchanged);
+        query.known_revision = None;
+        query.group = Some("tool".into());
+        let tools = window(&home, &query).unwrap();
+        assert_eq!(tools.rows.len(), 3);
+        assert!(
+            tools
+                .rows
+                .iter()
+                .any(|row| row.started_at == Some(3_590_000))
+        );
+        assert!(tools.rows.iter().any(
+            |row| row.event.call_id.as_deref() == Some("unmatched") && row.started_at.is_none()
+        ));
+        query.group = None;
+        query.end = first.previous;
+        let history = window(&home, &query).unwrap();
+        assert_eq!(history.rows[0].event.kind, "turn.input");
+        assert_eq!(history.next, Some(3_600_000));
+    }
+}

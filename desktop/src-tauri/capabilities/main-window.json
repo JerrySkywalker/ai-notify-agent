@@ -1,7 +1,7 @@
 {
   "identifier": "main-window",
-  "description": "Window controls for the AINotify main view",
-  "windows": ["main"],
+  "description": "Window controls for AINotify workbench views",
+  "windows": ["main", "trace"],
   "permissions": [
     "core:window:allow-close",
     "core:window:allow-is-maximized",

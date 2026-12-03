@@ -43,6 +43,7 @@ code { font-family: var(--mono); overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
 .layout { --rail: 186px; display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100vh; }
 .layout.sidebar-collapsed { --rail: 53px; }
+.layout.detached-trace { --rail: 126px; grid-template-columns: minmax(0, 1fr); }
 .sidebar-collapsed :is(.nav-label, .sidebar-footer, .sidebar-brand, .titlebar-brand strong) { display: none; }
 .sidebar-collapsed .titlebar-brand { justify-content: center; padding-inline: 0; }
 .sidebar-collapsed .sidebar { padding-inline: 5px; }
