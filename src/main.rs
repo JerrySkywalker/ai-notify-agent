@@ -5,7 +5,7 @@ use std::{
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool, acp,
+    Config, Home, Tool, acp, agy_stream,
     codex_lifecycle::{self, CodexFrontend, Operation},
     codex_passive,
     hooks::{self, Action, Frontend},
@@ -102,11 +102,17 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Forward an explicit OpenCode ACP v1 stdio connection and observe metadata.
+    /// Forward an explicit ACP v1 stdio connection and observe metadata.
     ObserveAcp {
         #[arg(long, value_enum)]
         frontend: acp::Client,
         /// The agent executable and its arguments after --.
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<OsString>,
+    },
+    /// Observe the official Antigravity headless NDJSON stream.
+    ObserveAgy {
+        /// The agy executable and its stream-json arguments after --.
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<OsString>,
     },
@@ -222,6 +228,12 @@ fn main() -> Result<()> {
         }
         Command::ObserveAcp { frontend, command } => {
             let code = acp::run(home, frontend, command)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Command::ObserveAgy { command } => {
+            let code = agy_stream::run(home, command)?;
             if code != 0 {
                 std::process::exit(code);
             }

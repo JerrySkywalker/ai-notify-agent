@@ -39,6 +39,7 @@
     'turn.completed': ['轮次完成', 'Turn completed'],
     'turn.failed': ['轮次失败', 'Turn failed'],
     'turn.cancelled': ['轮次取消', 'Turn interrupted'],
+    'turn.waiting': ['轮次等待输入', 'Turn waiting for input'],
     'turn.limited': ['轮次达到上限', 'Turn reached a limit'],
     'turn.refused': ['轮次拒绝', 'Turn refused'],
     'model.requested': ['模型请求开始', 'Model request started'],

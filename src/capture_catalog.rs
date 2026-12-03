@@ -7,6 +7,7 @@ pub enum Source {
     AppServer,
     Rollout,
     OpencodeStream,
+    AgyStream,
     Plugin,
     Acp,
 }
@@ -222,6 +223,15 @@ const TERMINALS: &[Terminal] = &[
     ),
 ];
 
+pub(crate) fn notification_available(client: &str, source: Source, action: &str) -> bool {
+    action == "turn.completed"
+        && match source {
+            Source::AppServer | Source::Rollout | Source::OpencodeStream => true,
+            Source::Acp => matches!(client, "opencode-cli" | "opencode-desktop"),
+            _ => false,
+        }
+}
+
 fn row(
     client: &str,
     source: Source,
@@ -248,7 +258,7 @@ fn row(
         condition_en: when.1,
         evidence,
         editable,
-        notify: editable && source != Source::Hook && action == "turn.completed",
+        notify: editable && notification_available(client, source, action),
     }
 }
 
@@ -568,7 +578,116 @@ pub fn catalog() -> Vec<Capability> {
             AdapterImplemented,
         ));
     }
-    for client in ["opencode-cli", "opencode-desktop"] {
+    for (action, native, name, condition) in [
+        (
+            "session.discovered",
+            "init",
+            ("发现会话", "Session discovered"),
+            (
+                "显式包装的 headless 运行返回会话 ID",
+                "An explicitly wrapped headless run supplies a session ID",
+            ),
+        ),
+        (
+            "model.configured",
+            "init",
+            ("会话模型配置", "Session model configured"),
+            (
+                "init 提供明确的模型名称",
+                "The init event supplies an explicit model name",
+            ),
+        ),
+        (
+            "turn.input",
+            "step_update · user_input",
+            ("提交输入", "Prompt submitted"),
+            (
+                "同一会话的新输入步骤",
+                "New input step in the enrolled session",
+            ),
+        ),
+        (
+            "model.output_observed",
+            "step_update · agent_response",
+            ("观察到回复输出", "Reply output observed"),
+            (
+                "每个步骤仅记录一次输出信号",
+                "One output observation per step",
+            ),
+        ),
+        (
+            "tool.started",
+            "step_update · tool",
+            ("工具开始", "Tool started"),
+            ("state = ACTIVE", "state = ACTIVE"),
+        ),
+        (
+            "tool.completed",
+            "step_update · tool",
+            ("工具完成", "Tool completed"),
+            (
+                "state = DONE 且没有工具错误",
+                "state = DONE without a tool error",
+            ),
+        ),
+        (
+            "tool.failed",
+            "step_update · tool",
+            ("工具失败", "Tool failed"),
+            (
+                "state = DONE 且带工具错误",
+                "state = DONE with a tool error",
+            ),
+        ),
+        (
+            "turn.completed",
+            "result",
+            ("轮次完成", "Turn completed"),
+            (
+                "匹配当前输入且 status = SUCCESS",
+                "Matches the current input and status = SUCCESS",
+            ),
+        ),
+        (
+            "turn.failed",
+            "result",
+            ("轮次失败", "Turn failed"),
+            (
+                "匹配当前输入且 status = ERROR 或 INVALID",
+                "Matches the current input and status = ERROR or INVALID",
+            ),
+        ),
+        (
+            "turn.cancelled",
+            "result",
+            ("轮次取消", "Turn interrupted"),
+            (
+                "status = CANCELED 或 INTERRUPTED",
+                "status = CANCELED or INTERRUPTED",
+            ),
+        ),
+        (
+            "turn.waiting",
+            "result",
+            ("轮次等待输入", "Turn waiting for input"),
+            (
+                "status = WAITING，轮次仍可继续",
+                "status = WAITING, the turn can continue",
+            ),
+        ),
+    ] {
+        result.push(row(
+            "agy-cli",
+            AgyStream,
+            action,
+            native,
+            name,
+            condition,
+            LocalReplay,
+        ));
+    }
+    for client in ["opencode-cli", "opencode-desktop", "agy-cli", "copilot-cli"] {
+        let open_code = matches!(client, "opencode-cli" | "opencode-desktop");
         let (tool_failure, permission) = if client == "opencode-cli" {
             (LocalReplay, NativeLocal)
         } else {
@@ -722,66 +841,16 @@ pub fn catalog() -> Vec<Capability> {
                 permission,
             ),
         ] {
-            result.push(row(client, Acp, action, native, name, condition, evidence));
-        }
-    }
-    for client in ["agy-cli", "copilot-cli"] {
-        for (action, native, labels, condition) in [
-            (
-                "session.started",
-                "session/new",
-                ("创建会话", "Session created"),
-                ("成功响应", "Successful response"),
-            ),
-            (
-                "session.resumed",
-                "session/load",
-                ("恢复会话", "Session resumed"),
-                ("需协商 loadSession", "Requires loadSession"),
-            ),
-            (
-                "turn.input",
-                "session/prompt",
-                ("提交输入", "Prompt submitted"),
-                ("请求", "Request"),
-            ),
-            (
-                "turn.completed",
-                "session/prompt",
-                ("轮次完成", "Turn completed"),
+            let evidence = if open_code { evidence } else { LocalReplay };
+            let condition = if !open_code && action == "turn.completed" {
                 (
-                    "响应 stopReason = end_turn",
-                    "Response stopReason = end_turn",
-                ),
-            ),
-            (
-                "tool.started",
-                "session/update · tool_call",
-                ("工具开始", "Tool started"),
-                ("状态 in_progress", "Status in_progress"),
-            ),
-            (
-                "tool.completed",
-                "session/update · tool_call_update",
-                ("工具完成", "Tool completed"),
-                ("状态 completed", "Status completed"),
-            ),
-            (
-                "permission.requested",
-                "session/request_permission",
-                ("请求审批", "Permission requested"),
-                ("由会话宿主处理", "Handled by the session host"),
-            ),
-        ] {
-            result.push(row(
-                client,
-                Acp,
-                action,
-                native,
-                labels,
-                condition,
-                ProtocolReference,
-            ));
+                    "stopReason = end_turn，只记录本机",
+                    "stopReason = end_turn, local trace only",
+                )
+            } else {
+                condition
+            };
+            result.push(row(client, Acp, action, native, name, condition, evidence));
         }
     }
     result

@@ -17,13 +17,10 @@ pub struct Decision {
     pub notify: bool,
 }
 
-fn default_for(source: Source, action: &str) -> Decision {
+fn default_for(client: &str, source: Source, action: &str) -> Decision {
     Decision {
         capture: true,
-        notify: matches!(
-            source,
-            Source::AppServer | Source::Rollout | Source::OpencodeStream | Source::Acp
-        ) && action == "turn.completed",
+        notify: capture_catalog::notification_available(client, source, action),
     }
 }
 
@@ -51,7 +48,7 @@ impl Policy {
             .find(|rule| {
                 rule.key.client == client && rule.key.source == source && rule.key.action == action
             })
-            .map_or_else(|| default_for(source, action), |rule| rule.decision)
+            .map_or_else(|| default_for(client, source, action), |rule| rule.decision)
     }
 
     fn state(&self) -> State {
@@ -122,7 +119,7 @@ fn normalize(edit: Edit, revision: u32) -> Result<Vec<Rule>> {
     }
     Ok(indexed
         .into_iter()
-        .filter(|(key, decision)| *decision != default_for(key.source, &key.action))
+        .filter(|(key, decision)| *decision != default_for(&key.client, key.source, &key.action))
         .map(|(key, decision)| Rule { key, decision })
         .collect())
 }

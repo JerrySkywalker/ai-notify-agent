@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::{Home, hooks::Frontend, queue, trace};
+use crate::{Home, Tool, hooks::Frontend, queue, trace};
 
 const MAX_FRAME: usize = 256 * 1024;
 const PENDING_FRAMES: usize = 64;
@@ -25,6 +25,8 @@ const PENDING_FRAMES: usize = 64;
 pub enum Client {
     OpencodeCli,
     OpencodeDesktop,
+    AgyCli,
+    CopilotCli,
 }
 
 impl Client {
@@ -32,25 +34,35 @@ impl Client {
         let (id, name) = match self {
             Self::OpencodeCli => ("opencode-cli", "OpenCode CLI"),
             Self::OpencodeDesktop => ("opencode-desktop", "OpenCode Desktop"),
+            Self::AgyCli => ("agy-cli", "Antigravity CLI"),
+            Self::CopilotCli => ("copilot-cli", "GitHub Copilot CLI"),
         };
         Frontend::new(id.to_owned(), name.to_owned())
+    }
+
+    fn tool(self) -> Tool {
+        match self {
+            Self::OpencodeCli | Self::OpencodeDesktop => Tool::OpenCode,
+            Self::AgyCli => Tool::AgyCli,
+            Self::CopilotCli => Tool::CopilotCli,
+        }
     }
 }
 
 #[derive(Clone, Copy)]
-enum Direction {
+pub(crate) enum Direction {
     ToAgent,
     ToClient,
 }
 
-struct Frame {
-    direction: Direction,
-    bytes: Vec<u8>,
-    at_ms: i64,
-    generation: u64,
+pub(crate) struct Frame {
+    pub(crate) direction: Direction,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) at_ms: i64,
+    pub(crate) generation: u64,
 }
 
-enum Record {
+pub(crate) enum Record {
     Frame(Frame),
     End,
 }
@@ -83,7 +95,7 @@ fn forward(
     mut source: impl BufRead,
     mut destination: impl Write,
     direction: Direction,
-    tap: &StreamTap,
+    tap: Option<&StreamTap>,
 ) -> io::Result<()> {
     let mut frame = Vec::new();
     let mut oversized = false;
@@ -92,19 +104,21 @@ fn forward(
         if chunk.is_empty() {
             return Ok(());
         }
-        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
-            if !oversized && frame.len() + part.len() <= MAX_FRAME {
-                frame.extend_from_slice(part);
-            } else if !oversized {
-                oversized = true;
-                frame.clear();
-                tap.gap();
-            }
-            if part.ends_with(b"\n") {
-                if !oversized {
-                    tap.frame(std::mem::take(&mut frame), direction);
+        if let Some(tap) = tap {
+            for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+                if !oversized && frame.len() + part.len() <= MAX_FRAME {
+                    frame.extend_from_slice(part);
+                } else if !oversized {
+                    oversized = true;
+                    frame.clear();
+                    tap.gap();
                 }
-                oversized = false;
+                if part.ends_with(b"\n") {
+                    if !oversized {
+                        tap.frame(std::mem::take(&mut frame), direction);
+                    }
+                    oversized = false;
+                }
             }
         }
         destination.write_all(chunk)?;
@@ -116,25 +130,38 @@ fn forward(
 
 /// Run an explicitly selected ACP stdio child and observe metadata off the forwarding path.
 pub fn run(home: Home, client: Client, command: Vec<OsString>) -> Result<i32> {
+    let frontend = client.frontend()?;
+    run_observed("ACP", command, true, move |rx| {
+        observe_frames(home, frontend, client.tool(), rx)
+    })
+}
+
+pub(crate) fn run_observed(
+    label: &'static str,
+    command: Vec<OsString>,
+    capture_input: bool,
+    observe: impl FnOnce(mpsc::Receiver<Record>) -> Result<()> + Send + 'static,
+) -> Result<i32> {
     let (program, args) = command
         .split_first()
-        .context("specify the ACP agent command")?;
-    let frontend = client.frontend()?;
+        .context("specify the observed agent command")?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("cannot start the ACP agent")?;
+        .context("cannot start the observed agent")?;
     let (tx, rx) = mpsc::sync_channel(PENDING_FRAMES);
     let tap = StreamTap {
         tx,
         dropped: Arc::new(AtomicU64::new(0)),
     };
     let recorder = thread::spawn(move || {
-        if observe_frames(home, frontend, rx).is_err() {
-            eprintln!("AINotify ACP observation stopped because the local trace was unavailable.");
+        if observe(rx).is_err() {
+            eprintln!(
+                "AINotify {label} observation stopped because the local trace was unavailable."
+            );
         }
     });
     let input_tap = tap.clone();
@@ -146,7 +173,7 @@ pub fn run(home: Home, client: Client, command: Vec<OsString>) -> Result<i32> {
             BufReader::new(io::stdin().lock()),
             stdin,
             Direction::ToAgent,
-            &input_tap,
+            capture_input.then_some(&input_tap),
         );
     });
     let stdout = child.stdout.take().expect("child stdout was piped");
@@ -154,7 +181,7 @@ pub fn run(home: Home, client: Client, command: Vec<OsString>) -> Result<i32> {
         BufReader::new(stdout),
         io::stdout().lock(),
         Direction::ToClient,
-        &tap,
+        Some(&tap),
     );
     if forwarded.is_err() {
         let _ = child.kill();
@@ -162,17 +189,22 @@ pub fn run(home: Home, client: Client, command: Vec<OsString>) -> Result<i32> {
     let exited = child.wait();
     let _ = tap.tx.send(Record::End);
     if recorder.join().is_err() {
-        eprintln!("AINotify ACP observation stopped unexpectedly.");
+        eprintln!("AINotify {label} observation stopped unexpectedly.");
     }
-    forwarded.context("could not forward ACP output")?;
+    forwarded.context("could not forward the observed agent output")?;
     Ok(exited?.code().unwrap_or(1))
 }
 
-fn observe_frames(home: Home, frontend: Frontend, rx: mpsc::Receiver<Record>) -> Result<()> {
+fn observe_frames(
+    home: Home,
+    frontend: Frontend,
+    tool: Tool,
+    rx: mpsc::Receiver<Record>,
+) -> Result<()> {
     trace::prepare(&home)?;
     let mut db = trace::writable(&home)?;
     db.busy_timeout(Duration::from_millis(750))?;
-    let mut observer = observe::Observer::new(home, frontend);
+    let mut observer = observe::Observer::new(home, frontend, tool);
     let mut generation = 0;
     while let Ok(Record::Frame(frame)) = rx.recv() {
         if frame.generation != generation {
@@ -206,7 +238,7 @@ mod tests {
             BufReader::with_capacity(32, &input[..]),
             &mut output,
             Direction::ToAgent,
-            &tap,
+            Some(&tap),
         )
         .unwrap();
         assert_eq!(output, input);

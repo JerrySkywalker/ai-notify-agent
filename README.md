@@ -94,7 +94,7 @@ Choose the API version of the service and the frontend using it. For an authenti
 
 While the watcher is connected, AINotify records session, model and tool metadata. Trace records exclude prompts, tool arguments, tool output and responses. Capture and delivery rules are configured per frontend and event in the desktop workbench. Run the AINotify sender to deliver confirmed completions. Stop the watcher with Ctrl+C. It reconnects after a transport interruption and starts with new live events, so an interruption can leave gaps in the timeline.
 
-## Observe an OpenCode ACP session
+## Observe an ACP session
 
 In your ACP client, set the agent command to the installed AINotify Agent and pass the OpenCode executable and its ordinary ACP arguments after `--`. For example, the full command for the standalone OpenCode runtime is:
 
@@ -105,3 +105,20 @@ ai-notify-agent observe-acp --frontend opencode-cli -- opencode acp
 Use `opencode-desktop` only for a connection that uses the bundled Desktop runtime. The ACP client controls prompts, permissions and cancellation. AINotify forwards the protocol and saves event metadata on a separate worker. The desktop workbench lists these events under **Standard ACP v1**. Source rules apply to explicitly configured ACP connections.
 
 A successful prompt can notify when OpenCode supplies the native assistant message ID used by the plugin and event stream. A success without that identifier stays in the local trace. Prompts, reply text, tool arguments and results are excluded from the trace. If a frame exceeds the observation limit or the recorder falls behind, protocol forwarding continues and the tracker discards incomplete in-flight observations.
+
+The same wrapper accepts ACP-capable releases of Antigravity and Copilot:
+
+```sh
+ai-notify-agent observe-acp --frontend agy-cli -- agy acp
+ai-notify-agent observe-acp --frontend copilot-cli -- copilot --acp
+```
+
+These ACP sources record metadata locally while the native Hook and ACP completion identities are being qualified together.
+
+## Observe Antigravity headless output
+
+```sh
+ai-notify-agent observe-agy -- agy --output-format stream-json -p "Read the project README"
+```
+
+The wrapper preserves output bytes and the agent's exit status. It reads metadata from `init`, `step_update` and `result` while the child is running. It works with single prompts and with `--input-format stream-json`. The desktop workbench exposes the resulting events under the Antigravity stream source. This source records local traces. The existing Antigravity completion Hook handles delivery.

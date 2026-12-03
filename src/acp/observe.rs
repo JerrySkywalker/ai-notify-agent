@@ -96,6 +96,7 @@ impl<'a> Activity<'a> {
 pub(super) struct Observer {
     home: Home,
     frontend: Frontend,
+    tool: Tool,
     state: State,
 }
 
@@ -108,10 +109,11 @@ struct State {
 }
 
 impl Observer {
-    pub(super) fn new(home: Home, frontend: Frontend) -> Self {
+    pub(super) fn new(home: Home, frontend: Frontend, tool: Tool) -> Self {
         Self {
             home,
             frontend,
+            tool,
             state: State::default(),
         }
     }
@@ -138,6 +140,7 @@ impl Observer {
             home: &self.home,
             db,
             frontend: &self.frontend,
+            tool: self.tool,
             at,
         };
         let id = RpcId::of(message);
@@ -260,8 +263,9 @@ impl State {
             Pending::Initialize => {
                 self.negotiated = error.is_null()
                     && result["protocolVersion"] == 1
-                    && result.pointer("/agentInfo/name").and_then(Value::as_str)
-                        == Some("OpenCode");
+                    && (!matches!(sink.tool, Tool::OpenCode)
+                        || result.pointer("/agentInfo/name").and_then(Value::as_str)
+                            == Some("OpenCode"));
             }
             Pending::Open { native, session } if error.is_null() && result.is_object() => {
                 let Some(session) = field(&result["sessionId"], 512).or(session) else {
@@ -309,6 +313,7 @@ impl State {
                 activity.model = state.model.as_deref();
                 activity.turn = Some(&turn.id);
                 if kind == "turn.completed"
+                    && matches!(sink.tool, Tool::OpenCode)
                     && opencode_id(&session, "ses_")
                     && let Some(message) = turn.final_message.as_deref()
                 {
@@ -346,7 +351,11 @@ impl State {
         let Some(turn) = state.running.as_mut() else {
             return Ok(());
         };
-        let child = update.pointer("/_meta/opencode~1child-session");
+        let child = if matches!(sink.tool, Tool::OpenCode) {
+            update.pointer("/_meta/opencode~1child-session")
+        } else {
+            None
+        };
         let mut activity = match kind {
             Some("agent_message_chunk") if child.is_none() => {
                 turn.final_message =
@@ -481,11 +490,15 @@ fn identifier(data: &Value) -> Option<String> {
 }
 
 fn model(value: &Value) -> Option<String> {
-    let options = value["configOptions"].as_array()?;
-    let option = options
-        .iter()
-        .find(|option| option["category"] == "model" || option["id"] == "model")?;
-    identifier(&option["currentValue"])
+    value["configOptions"]
+        .as_array()
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| option["category"] == "model" || option["id"] == "model")
+        })
+        .and_then(|option| identifier(&option["currentValue"]))
+        .or_else(|| value.pointer("/models/currentModelId").and_then(identifier))
 }
 
 fn opencode_id(value: &str, prefix: &str) -> bool {
@@ -498,6 +511,7 @@ struct Sink<'a> {
     home: &'a Home,
     db: &'a mut Connection,
     frontend: &'a Frontend,
+    tool: Tool,
     at: i64,
 }
 
@@ -511,8 +525,15 @@ impl Sink<'_> {
         let id = if let Some(message) = &activity.identity {
             opencode::completion_id(session, message)
         } else if activity.kind.starts_with("tool.") {
-            let key =
-                json!([SOURCE, session, activity.turn, activity.call, activity.kind]).to_string();
+            let key = json!([
+                SOURCE,
+                self.tool.key(),
+                session,
+                activity.turn,
+                activity.call,
+                activity.kind
+            ])
+            .to_string();
             Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
         } else {
             Uuid::new_v4()
@@ -520,7 +541,7 @@ impl Sink<'_> {
         let event = TraceEvent {
             schema_version: 1,
             id,
-            tool: Tool::OpenCode.key().to_owned(),
+            tool: self.tool.key().to_owned(),
             frontend: Some(self.frontend.clone()),
             kind: activity.kind.to_owned(),
             native_event: activity.native.to_owned(),
@@ -560,6 +581,7 @@ mod tests {
         let mut observer = Observer::new(
             home.clone(),
             Frontend::new("opencode-cli".to_owned(), "OpenCode CLI".to_owned()).unwrap(),
+            Tool::OpenCode,
         );
         use Direction::*;
         let script = [

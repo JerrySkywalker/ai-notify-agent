@@ -10,6 +10,7 @@
     app_server: ['专用适配 · App Server', 'App Server · adapter'],
     rollout: ['专用适配 · 会话日志', 'Transcript · adapter'],
     opencode_stream: ['专用适配 · OpenCode 事件流', 'OpenCode event stream · adapter'],
+    agy_stream: ['专用适配 · Antigravity 输出流', 'Antigravity output stream · adapter'],
     plugin: ['专用适配 · 插件事件', 'Plugin event · adapter'],
     acp: ['标准 ACP v1', 'Standard ACP v1'],
   }
@@ -32,7 +33,7 @@
   const rowId = (key: CaptureKey) => [key.client, key.source, key.action].join('/')
   const pairsMatch = (a: CaptureDecision, b: CaptureDecision) => a.capture === b.capture && a.notify === b.notify
   const defaultDecision = (row: Capability): CaptureDecision => ({ capture: row.editable, notify: row.notify })
-  const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout' || source === 'opencode_stream'
+  const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout' || source === 'opencode_stream' || source === 'agy_stream'
 
   let configuration = $state<CaptureConfiguration>()
   let passive = $state<CodexPassiveStatus>()

@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod agy;
+pub mod agy_stream;
 pub mod capture_catalog;
 pub mod capture_policy;
 pub mod codex_lifecycle;

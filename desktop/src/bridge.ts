@@ -56,7 +56,7 @@ export type TraceRequest = {
   scope: TraceScope; minutes: number; end: number | null; group: string;
   older: TraceCursor | null; known_revision: number | null
 }
-export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'opencode_stream' | 'plugin' | 'acp'
+export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'opencode_stream' | 'agy_stream' | 'plugin' | 'acp'
 export type CaptureKey = { client: string; source: CaptureSource; action: string }
 export type CaptureDecision = { capture: boolean; notify: boolean }
 export type CaptureRule = { key: CaptureKey; decision: CaptureDecision }
