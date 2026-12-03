@@ -1,7 +1,10 @@
 export const en = {
-  activity: 'Activity', hooks: 'Hooks', connection: 'Connection', appearance: 'Appearance',
+  activity: 'Activity', trace: 'Sessions and traces', sources: 'Capture and delivery', hooks: 'Hooks', connection: 'Connection and devices', appearance: 'Appearance',
+  collapseSidebar: 'Collapse sidebar', expandSidebar: 'Expand sidebar',
   desktop: 'Desktop agent', localDevice: 'Local device',
   activityIntro: 'Follow events from this device to your Relay.',
+  traceIntro: 'Inspect the execution events recorded on this device.',
+  sourcesIntro: 'Inspect lifecycle event sources and local capture status.',
   hooksIntro: 'Manage the completion hooks installed for each AI tool.',
   connectionIntro: 'Choose where this device sends completion events.',
   appearanceIntro: 'Set the language and colors for this device.',
@@ -53,9 +56,12 @@ export const en = {
 } as const
 
 export const zh: Record<keyof typeof en, string> = {
-  activity: '活动', hooks: 'Hooks', connection: '连接', appearance: '外观',
+  activity: '活动', trace: '会话与轨迹', sources: '采集与投递', hooks: 'Hook 管理', connection: '连接与设备', appearance: '外观',
+  collapseSidebar: '折叠侧栏', expandSidebar: '展开侧栏',
   desktop: '桌面采集端', localDevice: '本机设备',
   activityIntro: '查看本机事件从采集到 Relay 确认的进度。',
+  traceIntro: '检查本机记录的执行事件。',
+  sourcesIntro: '查看生命周期事件来源和本机采集状态。',
   hooksIntro: '查看并管理各个 AI 工具的完成事件 Hook。',
   connectionIntro: '设置本机发送完成事件的目的地。',
   appearanceIntro: '设置本机界面的语言与颜色。',

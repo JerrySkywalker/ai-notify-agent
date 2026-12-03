@@ -87,7 +87,7 @@ async fn take_navigation(app: AppHandle) -> Option<String> {
 async fn open_page(app: AppHandle, page: String) -> Result<(), String> {
     if !matches!(
         page.as_str(),
-        "activity" | "hooks" | "connection" | "appearance"
+        "activity" | "trace" | "sources" | "hooks" | "connection" | "appearance"
     ) {
         return Err("unknown settings page".into());
     }
@@ -321,6 +321,8 @@ fn run() -> Result<()> {
         .manage(Navigation::default())
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
+            commands::trace_recent,
+            commands::codex_lifecycle_status,
             commands::hook_status,
             commands::change_hook,
             commands::save_connection,

@@ -5,8 +5,9 @@ use std::{
 
 use ai_notify_agent::{
     Config, Home, Tool,
+    codex_lifecycle::{self, CodexFrontend, Operation},
     hooks::{self, Action, Frontend},
-    queue,
+    queue, trace,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -68,12 +69,26 @@ enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
+    /// Read metadata from the local execution trace.
+    Trace {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Record a turn/completed notification from a connected Codex app-server on stdin.
+    TraceIngestCodex {
+        #[arg(long, value_enum)]
+        frontend: CodexFrontend,
+    },
     #[command(hide = true)]
     Hook {
         #[arg(value_enum)]
         tool: Tool,
         #[arg(long, hide = true)]
         managed_ainotify_hook: bool,
+        #[arg(long, hide = true)]
+        managed_ainotify_trace: bool,
         #[arg(long, hide = true)]
         frontend: Option<String>,
         #[arg(long, hide = true)]
@@ -83,6 +98,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum HookAction {
+    /// Manage the separate asynchronous Codex lifecycle observers.
+    CodexLifecycle {
+        #[arg(value_enum)]
+        operation: Operation,
+        #[arg(long)]
+        tool_home: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        frontend: CodexFrontend,
+    },
     Install {
         tool: Tool,
         #[arg(long)]
@@ -111,6 +135,15 @@ fn main() -> Result<()> {
         None => Home::discover()?,
     };
     match args.command {
+        Command::Trace { session, limit } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&trace::recent(&home, session.as_deref(), limit)?)?
+            );
+        }
+        Command::TraceIngestCodex { frontend } => {
+            trace::record_codex_terminal(&home, frontend.identity()?, io::stdin().lock())?;
+        }
         Command::Queue => println!("{}", serde_json::to_string_pretty(&queue::status(&home)?)?),
         Command::RetryRejected { id } => queue::resolve_rejected(&home, id, true)?,
         Command::DiscardRejected { id, confirm } => {
@@ -196,6 +229,22 @@ fn main() -> Result<()> {
         }
         Command::Hooks { action } => {
             let (tool, tool_home, action) = match action {
+                HookAction::CodexLifecycle {
+                    operation,
+                    tool_home,
+                    frontend,
+                } => {
+                    let path = Tool::Codex.settings(tool_home.as_deref())?;
+                    let result = codex_lifecycle::update(
+                        &path,
+                        &home,
+                        &std::env::current_exe()?,
+                        frontend,
+                        operation,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    return Ok(());
+                }
                 HookAction::Install {
                     tool,
                     tool_home,
@@ -223,9 +272,23 @@ fn main() -> Result<()> {
             tool,
             frontend,
             event,
+            managed_ainotify_trace,
             ..
         } => {
             // A notification must not block the coding tool when local capture fails.
+            if matches!(tool, Tool::Codex) && managed_ainotify_trace {
+                let result = Frontend::from_hook_arg(frontend.as_deref()).and_then(|source| {
+                    let event = event
+                        .as_deref()
+                        .context("Codex trace hook requires --event")?;
+                    trace::capture_codex(&home, source, event, io::stdin().lock())
+                });
+                if result.is_err() {
+                    trace::note_capture_error(&home);
+                }
+                println!("{{}}");
+                return Ok(());
+            }
             let result = Frontend::from_hook_arg(frontend.as_deref()).and_then(|source| {
                 let input = io::stdin().lock();
                 if matches!(tool, Tool::CursorIde) {

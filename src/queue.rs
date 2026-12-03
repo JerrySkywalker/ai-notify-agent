@@ -189,6 +189,36 @@ pub(crate) fn capture_with_identity(
     Ok(Some(id))
 }
 
+pub(crate) fn queue_confirmed_codex_turn(
+    home: &Home,
+    frontend: Option<Frontend>,
+    session: String,
+    turn: String,
+    occurred_at_ms: i64,
+) -> Result<bool> {
+    let Some(config) = Config::load(home)? else {
+        return Ok(false);
+    };
+    let id = codex_stop_key(Some(&session), Some(&turn))
+        .context("confirmed Codex turn has no identity")?;
+    let event = Event {
+        schema_version: 1,
+        id,
+        tool: Tool::Codex.key().into(),
+        frontend,
+        kind: "turn.completed".into(),
+        device_name: config.device_name,
+        occurred_at_ms,
+        project: None,
+        session_id: Some(session),
+        turn_id: Some(turn),
+        message: None,
+        message_truncated: false,
+    };
+    enqueue_once(home, config.relay, event, id, "codex-stops")?;
+    Ok(true)
+}
+
 pub(crate) fn read_hook_input<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
     let mut bytes = Vec::new();
     input.take(HOOK_LIMIT + 1).read_to_end(&mut bytes)?;
@@ -553,6 +583,9 @@ impl Worker {
     }
 
     pub fn once(&self) -> Result<usize> {
+        if crate::trace::queue_confirmed_turns(&self.home).is_err() {
+            eprintln!("AINotify trace: confirmed turns remain pending");
+        }
         let mut status = status(&self.home)?;
         let Some(config) = Config::load(&self.home)? else {
             return Ok(0);

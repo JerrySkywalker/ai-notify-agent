@@ -4,9 +4,11 @@ use std::{
 };
 
 use ai_notify_agent::{
-    Config, Home, Tool, config,
+    Config, Home, Tool,
+    codex_lifecycle::{self, Binding, CodexFrontend, Operation},
+    config,
     hooks::{self, Action},
-    queue,
+    queue, trace,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,37 @@ pub struct ConnectionCheck {
 }
 
 type Reply<T> = std::result::Result<T, String>;
+
+#[tauri::command]
+pub async fn trace_recent(
+    collector: State<'_, Collector>,
+    session: Option<String>,
+) -> Reply<Vec<trace::TraceEvent>> {
+    let home = collector.home.clone();
+    tauri::async_runtime::spawn_blocking(move || trace::recent(&home, session.as_deref(), 500))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn codex_lifecycle_status(collector: State<'_, Collector>) -> Reply<Vec<Binding>> {
+    let home = collector.home.clone();
+    let binary = collector.binary.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Tool::Codex.settings(None)?;
+        codex_lifecycle::update(
+            &path,
+            &home,
+            &binary,
+            CodexFrontend::Desktop,
+            Operation::Status,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
 
 #[tauri::command]
 pub async fn create_phone_invitation(

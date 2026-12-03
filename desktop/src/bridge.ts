@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-export type Page = 'activity' | 'hooks' | 'connection' | 'appearance'
+export type Page = 'activity' | 'trace' | 'sources' | 'hooks' | 'connection' | 'appearance'
 export type Appearance = { language: number; theme: number; accent: number }
 export type Connection = { device_name: string; relay: string; include_message: boolean; summary_only: boolean }
 export type Delivery = {
@@ -21,6 +21,24 @@ export type Snapshot = {
   capture_error: boolean
 }
 export type HookStatus = { tool: string; path: string | null; installed: boolean | null; error: string | null }
+export type TraceEvent = {
+  id: string
+  tool: string
+  frontend: Delivery['frontend']
+  kind: string
+  native_event: string
+  source: string | null
+  observed_at_ms: number
+  session_id: string
+  turn_id: string | null
+  model: string | null
+  tool_name: string | null
+  call_id: string | null
+  agent_id: string | null
+  agent_type: string | null
+  status: string | null
+}
+export type LifecycleBinding = { event: string; title: string; installed: boolean; background: boolean }
 type WriterCheck = { device_id: string; checked_at_ms: number }
 
 export const native = isTauri()
@@ -46,6 +64,10 @@ let previewPage: Page | null = null
 
 export const bridge = {
   snapshot: async (): Promise<Snapshot> => native ? invoke('snapshot') : structuredClone(mock),
+  traceRecent: async (session?: string): Promise<TraceEvent[]> =>
+    native ? invoke('trace_recent', { session }) : [],
+  codexLifecycleStatus: async (): Promise<LifecycleBinding[]> =>
+    native ? invoke('codex_lifecycle_status') : [],
   hookStatus: async (): Promise<HookStatus[]> => native ? invoke('hook_status') : structuredClone(mockHooks),
   changeHook: async (key: string, action: 'install' | 'remove'): Promise<void> => {
     if (native) return invoke('change_hook', { key, action })

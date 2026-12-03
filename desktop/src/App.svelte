@@ -4,15 +4,19 @@
   import { en, zh } from './i18n'
   import TitleBar from './TitleBar.svelte'
   import RelayManagement from './RelayManagement.svelte'
+  import TraceWorkbench from './TraceWorkbench.svelte'
+  import CaptureSources from './CaptureSources.svelte'
   import { toDataURL } from 'qrcode'
 
   const tray = new URLSearchParams(window.location.search).has('tray')
   const windowsChrome = native && navigator.userAgent.includes('Windows')
   const pages: { name: Page; icon: string }[] = [
-    { name: 'activity', icon: 'activity' }, { name: 'hooks', icon: 'hooks' },
+    { name: 'activity', icon: 'activity' }, { name: 'trace', icon: 'trace' },
+    { name: 'sources', icon: 'sources' }, { name: 'hooks', icon: 'hooks' },
     { name: 'connection', icon: 'connection' }, { name: 'appearance', icon: 'appearance' },
   ]
   let page = $state<Page>('activity')
+  let sidebarCollapsed = $state(localStorage.getItem('ainotify.sidebar.collapsed') === 'true')
   let data = $state<Snapshot>()
   let appearance = $state<Appearance>({ language: 0, theme: 0, accent: 0 })
   let savingAppearance = $state(false)
@@ -53,6 +57,7 @@
 
   $effect(() => { document.documentElement.lang = chinese ? 'zh-CN' : 'en' })
   $effect(() => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.accent = accent })
+  $effect(() => { if (!tray) localStorage.setItem('ainotify.sidebar.collapsed', String(sidebarCollapsed)) })
 
   function time(milliseconds: number | null | undefined, date = false) {
     if (milliseconds == null) return '—'
@@ -270,14 +275,20 @@
     </div>
   </div>
 {:else}
-  <div class="layout">
+  <div class="layout" class:sidebar-collapsed={sidebarCollapsed}>
     {#if windowsChrome || !native}<TitleBar t={t} active={windowsChrome} />{/if}
-    <aside class="sidebar">
+    <aside class="sidebar" id="main-sidebar">
       {#if native && !windowsChrome}<div class="sidebar-brand">AINotify</div>{/if}
-      <nav aria-label={t.settings}>
+      <button type="button" class="subtle sidebar-toggle" aria-expanded={!sidebarCollapsed} aria-controls="main-navigation"
+        aria-label={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+        title={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+        onclick={() => sidebarCollapsed = !sidebarCollapsed}>
+        <span aria-hidden="true">{sidebarCollapsed ? '›' : '‹'}</span>
+      </button>
+      <nav id="main-navigation" aria-label={t.settings}>
         {#each pages as item}
-          <button aria-current={page === item.name ? 'page' : undefined} onclick={() => go(item.name)}>
-            <span aria-hidden="true" class="nav-icon {item.icon}"></span>{t[item.name]}
+          <button aria-current={page === item.name ? 'page' : undefined} aria-label={t[item.name]} title={sidebarCollapsed ? t[item.name] : undefined} onclick={() => go(item.name)}>
+            <span aria-hidden="true" class="nav-icon {item.icon}"></span><span class="nav-label">{t[item.name]}</span>
           </button>
         {/each}
       </nav>
@@ -287,7 +298,7 @@
       </div>
     </aside>
 
-    <main>
+    <main class:trace-page={page === 'trace'}>
       <div class="heading">
         <div><h1>{t[page]}</h1><p>{t[`${page}Intro`]}</p></div>
         {#if page === 'activity'}
@@ -329,6 +340,10 @@
             <div class="empty"><strong>{t.noEvents}</strong><p>{t.empty}</p></div>
           {/if}
         </section>
+      {:else if page === 'trace'}
+        <TraceWorkbench {chinese} />
+      {:else if page === 'sources'}
+        <CaptureSources {chinese} />
       {:else if page === 'hooks'}
         <section class="surface hook-list">
           <div class="section-title"><h2>{t.hookTitle}</h2><span>{t.stop}</span></div>

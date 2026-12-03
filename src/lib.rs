@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod codex_lifecycle;
 pub mod config;
 pub mod copilot;
 pub mod cursor;
@@ -6,6 +7,7 @@ pub mod grok;
 pub mod hooks;
 pub mod opencode;
 pub mod queue;
+pub mod trace;
 
 pub use config::{Config, Home};
 pub use hooks::Tool;

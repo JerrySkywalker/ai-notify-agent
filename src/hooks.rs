@@ -247,6 +247,15 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
 }
 
 const OWNER: &str = "--managed-ainotify-hook";
+const TRACE_OWNER: &str = "--managed-ainotify-trace";
+
+fn command_owner(tool: Tool, event: Option<&str>) -> &'static str {
+    if matches!(tool, Tool::Codex) && event.is_some() {
+        TRACE_OWNER
+    } else {
+        OWNER
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn command_with_event(
@@ -256,6 +265,7 @@ pub(crate) fn command_with_event(
     frontend: Option<&Frontend>,
     event: Option<&str>,
 ) -> Result<String> {
+    let owner = command_owner(tool, event);
     let source = frontend
         .map(Frontend::argument)
         .transpose()?
@@ -280,7 +290,7 @@ pub(crate) fn command_with_event(
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
-        OWNER,
+        owner,
     );
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     Ok(format!(
@@ -297,6 +307,7 @@ pub(crate) fn command_with_event(
     frontend: Option<&Frontend>,
     event: Option<&str>,
 ) -> Result<String> {
+    let owner = command_owner(tool, event);
     let source = frontend
         .map(Frontend::argument)
         .transpose()?
@@ -316,7 +327,7 @@ pub(crate) fn command_with_event(
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
-        OWNER
+        owner
     ))
 }
 
@@ -325,6 +336,14 @@ fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) 
 }
 
 pub(crate) fn owned(command: &str) -> bool {
+    owns(command, OWNER)
+}
+
+pub(crate) fn owns_trace(command: &str) -> bool {
+    owns(command, TRACE_OWNER)
+}
+
+fn owns(command: &str, marker: &str) -> bool {
     #[cfg(windows)]
     {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -337,10 +356,10 @@ pub(crate) fn owned(command: &str) -> bool {
                 .map(|word| u16::from_le_bytes([word[0], word[1]]))
                 .collect();
             return String::from_utf16_lossy(&units)
-                .ends_with(&format!(" {OWNER}; exit $LASTEXITCODE"));
+                .ends_with(&format!(" {marker}; exit $LASTEXITCODE"));
         }
     }
-    command.ends_with(&format!(" {OWNER}"))
+    command.ends_with(&format!(" {marker}"))
 }
 
 #[cfg(test)]
