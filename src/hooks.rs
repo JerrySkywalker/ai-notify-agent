@@ -104,6 +104,10 @@ pub struct Frontend {
 }
 
 impl Frontend {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn new(id: String, label: String) -> Result<Self> {
         let label = label.trim().to_owned();
         if id.is_empty()

@@ -106,6 +106,9 @@ enum HookAction {
         tool_home: Option<PathBuf>,
         #[arg(long, value_enum)]
         frontend: CodexFrontend,
+        /// Opt in to terminal metadata from exact hook-referenced files beneath this directory.
+        #[arg(long)]
+        rollout_root: Option<PathBuf>,
     },
     Install {
         tool: Tool,
@@ -233,7 +236,18 @@ fn main() -> Result<()> {
                     operation,
                     tool_home,
                     frontend,
+                    rollout_root,
                 } => {
+                    if let Some(root) = &rollout_root {
+                        anyhow::ensure!(
+                            matches!(operation, Operation::Install),
+                            "--rollout-root requires install"
+                        );
+                        anyhow::ensure!(
+                            root.is_dir(),
+                            "Codex rollout root must be an existing directory"
+                        );
+                    }
                     let path = Tool::Codex.settings(tool_home.as_deref())?;
                     let result = codex_lifecycle::update(
                         &path,
@@ -242,6 +256,12 @@ fn main() -> Result<()> {
                         frontend,
                         operation,
                     )?;
+                    if let Some(root) = rollout_root {
+                        trace::set_codex_rollout_root(&home, &frontend.identity()?, &root)?;
+                    }
+                    if matches!(operation, Operation::Remove) {
+                        trace::clear_codex_rollout_root(&home, &frontend.identity()?)?;
+                    }
                     println!("{}", serde_json::to_string_pretty(&result)?);
                     return Ok(());
                 }

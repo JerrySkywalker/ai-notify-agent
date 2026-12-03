@@ -1,4 +1,8 @@
-use std::{io::Read, path::PathBuf, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, params};
@@ -6,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Home,
+    Home, codex_rollout,
     config::{atomic_write, private_dir},
     hooks::Frontend,
     queue,
@@ -26,6 +30,7 @@ struct CodexHook {
     source: Option<String>,
     trigger: Option<String>,
     status: Option<String>,
+    transcript_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +83,14 @@ pub(crate) fn prepare(home: &Home) -> Result<()> {
     private_dir(path.parent().context("trace store needs a parent")?)?;
     let db = Connection::open(path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
+    ensure_schema(&db)
+}
+
+fn ensure_schema(db: &Connection) -> Result<()> {
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY,
@@ -90,6 +103,8 @@ pub(crate) fn prepare(home: &Home) -> Result<()> {
             event_id TEXT PRIMARY KEY REFERENCES events(id)
         );",
     )?;
+    codex_rollout::prepare(db)?;
+    db.pragma_update(None, "user_version", 1)?;
     Ok(())
 }
 
@@ -145,7 +160,11 @@ pub fn capture_codex(
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
     };
-    insert(&writable(home)?, &event)?;
+    let mut db = writable(home)?;
+    let transaction = db.transaction()?;
+    insert(&transaction, &event)?;
+    codex_rollout::schedule(&transaction, &event, hook.transcript_path)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -154,6 +173,7 @@ fn writable(home: &Home) -> Result<Connection> {
     db.busy_timeout(Duration::from_millis(15))?;
     // Bound the data file independently of the sender's queue quota.
     db.pragma_update(None, "max_page_count", 16384)?;
+    ensure_schema(&db)?;
     Ok(db)
 }
 
@@ -179,43 +199,81 @@ pub fn record_codex_terminal(home: &Home, frontend: Frontend, input: impl Read) 
         "expected turn/completed"
     );
     let turn = notification.params.turn;
-    let kind = match turn.status.as_str() {
-        "completed" if turn.error.is_none() => "turn.completed",
-        "failed" | "completed" => "turn.failed",
-        "interrupted" => "turn.cancelled",
-        _ => anyhow::bail!("unknown Codex terminal status"),
+    let status = if turn.status == "completed" && turn.error.is_some() {
+        "failed"
+    } else {
+        &turn.status
     };
     let session = field(Some(notification.params.thread_id), 512).context("missing thread ID")?;
     let turn_id = field(Some(turn.id), 512).context("missing turn ID")?;
-    let key = serde_json::to_vec(&("ainotify:codex-terminal", &session, &turn_id))?;
+    prepare(home)?;
+    let mut db = writable(home)?;
+    let transaction = db.transaction()?;
+    store_terminal(
+        &transaction,
+        frontend,
+        &session,
+        &turn_id,
+        status,
+        "codex-app-server",
+        &notification.method,
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn store_terminal(
+    db: &Connection,
+    frontend: Frontend,
+    session: &str,
+    turn_id: &str,
+    status: &str,
+    source: &str,
+    native: &str,
+) -> Result<()> {
+    let kind = match status {
+        "completed" => "turn.completed",
+        "failed" => "turn.failed",
+        "interrupted" => "turn.cancelled",
+        _ => anyhow::bail!("unknown Codex terminal status"),
+    };
+    let key = serde_json::to_vec(&("ainotify:codex-terminal", session, turn_id))?;
     let event = TraceEvent {
         schema_version: 1,
         id: Uuid::new_v5(&Uuid::NAMESPACE_URL, &key),
         tool: "codex".into(),
         frontend: Some(frontend),
         kind: kind.to_owned(),
-        native_event: notification.method,
-        source: Some("codex-app-server".to_owned()),
+        native_event: native.to_owned(),
+        source: Some(source.to_owned()),
         observed_at_ms: queue::now(),
-        session_id: session,
-        turn_id: Some(turn_id),
+        session_id: session.to_owned(),
+        turn_id: Some(turn_id.to_owned()),
         model: None,
         tool_name: None,
         call_id: None,
         agent_id: None,
         agent_type: None,
-        status: Some(turn.status),
+        status: Some(status.to_owned()),
     };
-    prepare(home)?;
-    let mut db = writable(home)?;
-    let transaction = db.transaction()?;
-    if insert(&transaction, &event)? && event.kind == "turn.completed" {
-        transaction.execute(
+    if insert(db, &event)? && event.kind == "turn.completed" {
+        db.execute(
             "INSERT INTO confirmed_turn_outbox (event_id) VALUES (?1)",
             [event.id.to_string()],
         )?;
     }
-    transaction.commit()?;
+    Ok(())
+}
+
+pub fn set_codex_rollout_root(home: &Home, frontend: &Frontend, root: &Path) -> Result<()> {
+    prepare(home)?;
+    codex_rollout::set_root(&writable(home)?, frontend.id(), root)
+}
+
+pub fn clear_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<()> {
+    if store_path(home).is_file() {
+        codex_rollout::clear_root(&mut writable(home)?, frontend.id())?;
+    }
     Ok(())
 }
 
@@ -223,7 +281,10 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     if !store_path(home).is_file() {
         return Ok(());
     }
-    let db = writable(home)?;
+    let mut db = writable(home)?;
+    if codex_rollout::resolve(&mut db).is_err() {
+        eprintln!("AINotify trace: local Codex terminal observations remain pending");
+    }
     let events = {
         let mut stmt = db.prepare(
             "SELECT events.payload FROM confirmed_turn_outbox
@@ -349,5 +410,48 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, "turn.failed");
         assert!(!serde_json::to_string(&rows).unwrap().contains("discarded"));
+    }
+
+    #[test]
+    fn scopes_rollout_reconciliation_and_waits_for_a_terminal_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("collector"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let path = sessions.join(format!("rollout-fixture-{session}.jsonl"));
+        let frontend = Frontend::new("codex-desktop".into(), "Codex Desktop".into()).unwrap();
+        crate::Config::new(
+            "fixture",
+            "http://127.0.0.1:5555",
+            "fixture-writer-token-0000",
+            false,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        prepare(&home).unwrap();
+        let hook = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "Stop", "session_id": session, "turn_id": "one", "transcript_path": path
+        })).unwrap();
+        std::fs::write(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"other\"}}\n").unwrap();
+        capture_codex(&home, Some(frontend.clone()), "Stop", hook.as_slice()).unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        assert!(!home.queue_path().is_dir());
+        set_codex_rollout_root(&home, &frontend, &sessions).unwrap();
+        capture_codex(&home, Some(frontend), "Stop", hook.as_slice()).unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        assert!(!home.queue_path().is_dir());
+
+        std::fs::write(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"one\",\"last_agent_message\":\"omit-text\"}}\n").unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        assert_eq!(std::fs::read_dir(home.queue_path()).unwrap().count(), 1);
+        let rows = recent(&home, Some(&session), 10).unwrap();
+        assert_eq!(rows[0].kind, "turn.completed");
+        assert_eq!(rows[0].source.as_deref(), Some("codex-rollout"));
+        let serialized = serde_json::to_string(&rows).unwrap();
+        assert!(!serialized.contains("omit-text"));
+        assert!(!serialized.contains("rollout-fixture-"));
     }
 }
