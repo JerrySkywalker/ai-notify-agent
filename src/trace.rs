@@ -663,6 +663,51 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_completion_rule_applies_regardless_of_confirmation_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        let cli = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        prepare(&home).unwrap();
+        let edit = serde_json::from_value(serde_json::json!({
+            "revision": 0,
+            "rules": [{
+                "key": {"client":"codex-cli","source":"rollout","action":"turn.completed"},
+                "decision": {"capture":true,"notify":false,"silent":true}
+            }]
+        }))
+        .unwrap();
+        crate::capture_policy::apply(&home, edit).unwrap();
+        let policy = Policy::load(&home).unwrap();
+        let db = writable(&home).unwrap();
+        for source in [TerminalSource::AppServer, TerminalSource::Rollout] {
+            store_terminal(
+                &db,
+                &policy,
+                TerminalObservation {
+                    frontend: cli.clone(),
+                    session: "quiet-session",
+                    turn_id: "quiet-turn",
+                    status: "completed",
+                    source,
+                    native: "complete",
+                    source_at_ms: None,
+                },
+            )
+            .unwrap();
+        }
+        let counts: (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM codex_terminal_sources),
+                    (SELECT count(*) FROM confirmed_turn_outbox),
+                    (SELECT count(*) FROM silent_turn_outbox)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (2, 0, 1));
+    }
+
+    #[test]
     fn migrates_the_locked_v1_store_without_discarding_events_or_the_outbox() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_owned());
