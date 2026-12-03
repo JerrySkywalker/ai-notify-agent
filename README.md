@@ -80,3 +80,16 @@ ai-notify-agent hooks install copilot-cli --tool-home .github/hooks
 Use the same tool and hook directory with `hooks status` or `hooks remove`. For Copilot CLI, review the project through the CLI's own folder trust flow. The collector emits a completion event from `agentStop`. The event carries the source and session identity. It leaves the reply and transcript on the workstation.
 
 Cursor IDE uses `afterAgentResponse` and `stop` to forward the last reply when message forwarding is enabled. It correlates conversation and generation IDs before enqueuing.
+
+## Observe an OpenCode event stream
+
+Start an OpenCode service for the workspace you want to observe. Bind it to a loopback IP and connect the OpenCode client to that same service. Start the watcher in a separate terminal with the same AINotify home as the sender.
+
+```sh
+ai-notify-agent watch-opencode --api v1 --frontend cli --endpoint http://127.0.0.1:4096
+ai-notify-agent watch-opencode --api v2 --frontend desktop --endpoint http://127.0.0.1:4096 --password-stdin
+```
+
+Choose the API version of the service and the frontend using it. For an authenticated service, pass its HTTP Basic password over standard input. Use `--username` for an OpenCode v1 service configured with a different Basic username. The watcher uses an explicitly selected connection, so label a service as a single frontend only when it is dedicated to that frontend.
+
+While the watcher is connected, AINotify records session, model and tool metadata. Trace records exclude prompts, tool arguments, tool output and responses. Capture and delivery rules are configured per frontend and event in the desktop workbench. Run the AINotify sender to deliver confirmed completions. Stop the watcher with Ctrl+C. It reconnects after a transport interruption and starts with new live events, so an interruption can leave gaps in the timeline.

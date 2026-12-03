@@ -83,6 +83,11 @@ struct Completion {
     message: String,
 }
 
+pub(crate) fn completion_id(session: &str, message: &str) -> Uuid {
+    let identity = json!(["ainotify:opencode", session, message]).to_string();
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes())
+}
+
 pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Result<()> {
     let mut bytes = Vec::new();
     input.take(queue::HOOK_LIMIT + 1).read_to_end(&mut bytes)?;
@@ -97,12 +102,7 @@ pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Res
     {
         return Ok(());
     }
-    let identity = json!([
-        "ainotify:opencode",
-        completion.session_id,
-        completion.message_id
-    ]);
-    let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.to_string().as_bytes());
+    let id = completion_id(&completion.session_id, &completion.message_id);
     let payload = serde_json::to_vec(&json!({
         "hook_event_name": "Stop",
         "session_id": completion.session_id,

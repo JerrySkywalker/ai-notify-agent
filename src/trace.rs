@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Home,
+    Home, Tool,
     capture_catalog::{Source, hook_action},
     capture_policy::Policy,
     codex_passive, codex_rollout,
@@ -420,8 +420,14 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
         let turn = event
             .turn_id
             .context("confirmed trace event has no turn ID")?;
-        if !queue::queue_confirmed_codex_turn(
+        let tool = match event.tool.as_str() {
+            "codex" => Tool::Codex,
+            "opencode" => Tool::OpenCode,
+            _ => anyhow::bail!("unsupported confirmed trace tool"),
+        };
+        if !queue::queue_confirmed_turn(
             home,
+            tool,
             event.frontend,
             event.session_id,
             turn,

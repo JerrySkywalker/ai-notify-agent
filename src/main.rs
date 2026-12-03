@@ -8,7 +8,7 @@ use ai_notify_agent::{
     codex_lifecycle::{self, CodexFrontend, Operation},
     codex_passive,
     hooks::{self, Action, Frontend},
-    queue, trace,
+    opencode_stream, queue, trace,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -86,6 +86,20 @@ enum Command {
     WatchCodex {
         #[command(subcommand)]
         action: CodexWatchAction,
+    },
+    /// Subscribe to the official event stream of an explicit local OpenCode server.
+    WatchOpencode {
+        #[arg(long, value_enum)]
+        api: opencode_stream::Api,
+        #[arg(long, value_enum)]
+        frontend: opencode_stream::Client,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long, default_value = "opencode")]
+        username: String,
+        /// Read the optional HTTP Basic password from stdin to EOF.
+        #[arg(long)]
+        password_stdin: bool,
     },
     #[command(hide = true)]
     Hook {
@@ -172,6 +186,30 @@ fn main() -> Result<()> {
                 CodexWatchAction::Status => codex_passive::status(&home),
             }?;
             println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        Command::WatchOpencode {
+            api,
+            frontend,
+            endpoint,
+            username,
+            password_stdin,
+        } => {
+            let mut password = String::new();
+            if password_stdin {
+                io::stdin().take(4097).read_to_string(&mut password)?;
+                anyhow::ensure!(
+                    password.len() <= 4096,
+                    "OpenCode password exceeded the input limit"
+                );
+            }
+            opencode_stream::watch(
+                &home,
+                api,
+                frontend,
+                &endpoint,
+                &username,
+                password_stdin.then(|| password.trim_end_matches(['\r', '\n'])),
+            )?;
         }
         Command::Queue => println!("{}", serde_json::to_string_pretty(&queue::status(&home)?)?),
         Command::RetryRejected { id } => queue::resolve_rejected(&home, id, true)?,

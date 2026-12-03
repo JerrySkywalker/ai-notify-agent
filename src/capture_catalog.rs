@@ -6,6 +6,7 @@ pub enum Source {
     Hook,
     AppServer,
     Rollout,
+    OpencodeStream,
     Plugin,
     Acp,
 }
@@ -170,6 +171,7 @@ pub(crate) fn hook_action(native: &str, context: Option<&str>) -> Option<&'stati
 pub enum Evidence {
     RuntimeInventory,
     LocalReplay,
+    NativeLocal,
     AdapterImplemented,
     ProtocolReference,
     RequiresSynchronousHook,
@@ -229,7 +231,10 @@ fn row(
     when: Labels,
     evidence: Evidence,
 ) -> Capability {
-    let editable = matches!(evidence, Evidence::RuntimeInventory | Evidence::LocalReplay);
+    let editable = matches!(
+        evidence,
+        Evidence::RuntimeInventory | Evidence::LocalReplay | Evidence::NativeLocal
+    );
     Capability {
         key: Key {
             client: client.into(),
@@ -363,6 +368,179 @@ pub fn catalog() -> Vec<Capability> {
         }
     }
     for client in ["opencode-desktop", "opencode-cli"] {
+        let desktop = client == "opencode-desktop";
+        for (action, v1, v2, name, cli_condition, desktop_condition) in [
+            (
+                "session.started",
+                "session.created",
+                "session.created",
+                ("会话开始", "Session started"),
+                ("监听期间创建会话", "Session created while connected"),
+                ("监听期间创建会话", "Session created while connected"),
+            ),
+            (
+                "turn.input_observed",
+                "message.updated",
+                "session.inbox.enqueued",
+                ("观察到输入", "Input observed"),
+                ("info.role = user", "info.role = user"),
+                ("item.type = user", "item.type = user"),
+            ),
+            (
+                "model.configured",
+                "message.updated",
+                "session.step.started",
+                ("轮次模型配置", "Turn model configured"),
+                ("助手消息带 modelID", "Assistant message supplies modelID"),
+                ("步骤提供模型 ID", "Step supplies a model ID"),
+            ),
+            (
+                "turn.completed",
+                "message.updated",
+                "session.step.ended + session.execution.succeeded",
+                ("轮次完成", "Turn completed"),
+                (
+                    "助手消息已完成，finish = stop，且无 error",
+                    "Completed assistant message, finish = stop, no error",
+                ),
+                (
+                    "同一会话本轮最后一步 finish = stop，随后收到执行成功",
+                    "Same execution ends with finish = stop, then reports success",
+                ),
+            ),
+            (
+                "turn.failed",
+                "message.updated",
+                "session.execution.failed",
+                ("轮次失败", "Turn failed"),
+                (
+                    "助手消息终态带 error",
+                    "Completed assistant message has an error",
+                ),
+                ("服务报告执行失败", "Server reports execution failure"),
+            ),
+        ] {
+            result.push(row(
+                client,
+                OpencodeStream,
+                action,
+                if desktop { v2 } else { v1 },
+                name,
+                if desktop {
+                    desktop_condition
+                } else {
+                    cli_condition
+                },
+                NativeLocal,
+            ));
+        }
+        result.push(row(
+            client,
+            OpencodeStream,
+            "turn.cancelled",
+            if desktop {
+                "session.execution.interrupted"
+            } else {
+                "message.updated"
+            },
+            ("轮次取消", "Turn interrupted"),
+            if desktop {
+                ("服务报告执行中断", "Server reports an interruption")
+            } else {
+                ("MessageAbortedError", "MessageAbortedError")
+            },
+            LocalReplay,
+        ));
+        if desktop {
+            result.push(row(
+                client,
+                OpencodeStream,
+                "turn.started",
+                "session.execution.started",
+                ("轮次开始", "Turn started"),
+                ("服务报告执行开始", "Server reports execution start"),
+                NativeLocal,
+            ));
+            for (action, native, name, evidence) in [
+                (
+                    "tool.call_observed",
+                    "session.tool.input.started",
+                    ("观察到工具调用", "Tool call observed"),
+                    NativeLocal,
+                ),
+                (
+                    "tool.started",
+                    "session.tool.called",
+                    ("工具开始", "Tool started"),
+                    NativeLocal,
+                ),
+                (
+                    "tool.completed",
+                    "session.tool.success",
+                    ("工具完成", "Tool completed"),
+                    LocalReplay,
+                ),
+                (
+                    "tool.failed",
+                    "session.tool.failed",
+                    ("工具失败", "Tool failed"),
+                    NativeLocal,
+                ),
+            ] {
+                result.push(row(
+                    client,
+                    OpencodeStream,
+                    action,
+                    native,
+                    name,
+                    ("只记录工具及关联 ID", "Records only tool metadata and IDs"),
+                    evidence,
+                ));
+            }
+        } else {
+            result.push(row(
+                client,
+                OpencodeStream,
+                "session.error_observed",
+                "session.error",
+                ("观察到会话错误", "Session error observed"),
+                (
+                    "只记录会话级错误信号",
+                    "Records a session-level error signal",
+                ),
+                NativeLocal,
+            ));
+            for (action, status, name, evidence) in [
+                (
+                    "tool.started",
+                    "state.status = running",
+                    ("工具开始", "Tool started"),
+                    NativeLocal,
+                ),
+                (
+                    "tool.completed",
+                    "state.status = completed",
+                    ("工具完成", "Tool completed"),
+                    NativeLocal,
+                ),
+                (
+                    "tool.failed",
+                    "state.status = error",
+                    ("工具失败", "Tool failed"),
+                    LocalReplay,
+                ),
+            ] {
+                result.push(row(
+                    client,
+                    OpencodeStream,
+                    action,
+                    "message.part.updated",
+                    name,
+                    (status, status),
+                    evidence,
+                ));
+            }
+        }
         result.push(row(
             client,
             Plugin,

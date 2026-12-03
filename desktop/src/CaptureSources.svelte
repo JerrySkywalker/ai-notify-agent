@@ -9,12 +9,14 @@
     hook: ['专用适配 · 原生 Hook', 'Native hook · adapter'],
     app_server: ['专用适配 · App Server', 'App Server · adapter'],
     rollout: ['专用适配 · 会话日志', 'Transcript · adapter'],
+    opencode_stream: ['专用适配 · OpenCode 事件流', 'OpenCode event stream · adapter'],
     plugin: ['专用适配 · 插件事件', 'Plugin event · adapter'],
     acp: ['标准 ACP v1', 'Standard ACP v1'],
   }
   const evidence: Record<Capability['evidence'], [string, string]> = {
     runtime_inventory: ['原生已识别 · 触发待验', 'Discovered · live run pending'],
     local_replay: ['本机回放 · 生产接入待验', 'Replayed locally · live connection pending'],
+    native_local: ['隔离环境 · 原生已验', 'Verified in an isolated native run'],
     adapter_implemented: ['独立通知适配器', 'Separate notification adapter'],
     protocol_reference: ['协议支持 · 接入待验', 'Protocol-defined · integration pending'],
     requires_synchronous_hook: ['仅同步 · 已跳过', 'Synchronous · skipped'],
@@ -30,7 +32,7 @@
   const rowId = (key: CaptureKey) => [key.client, key.source, key.action].join('/')
   const pairsMatch = (a: CaptureDecision, b: CaptureDecision) => a.capture === b.capture && a.notify === b.notify
   const defaultDecision = (row: Capability): CaptureDecision => ({ capture: row.editable, notify: row.notify })
-  const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout'
+  const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout' || source === 'opencode_stream'
 
   let configuration = $state<CaptureConfiguration>()
   let passive = $state<CodexPassiveStatus>()

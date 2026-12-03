@@ -20,7 +20,10 @@ pub struct Decision {
 fn default_for(source: Source, action: &str) -> Decision {
     Decision {
         capture: true,
-        notify: matches!(source, Source::AppServer | Source::Rollout) && action == "turn.completed",
+        notify: matches!(
+            source,
+            Source::AppServer | Source::Rollout | Source::OpencodeStream
+        ) && action == "turn.completed",
     }
 }
 

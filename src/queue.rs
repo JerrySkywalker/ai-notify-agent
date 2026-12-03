@@ -195,8 +195,9 @@ pub(crate) fn capture_with_identity(
     Ok(Some(id))
 }
 
-pub(crate) fn queue_confirmed_codex_turn(
+pub(crate) fn queue_confirmed_turn(
     home: &Home,
+    tool: Tool,
     frontend: Option<Frontend>,
     session: String,
     turn: String,
@@ -205,12 +206,22 @@ pub(crate) fn queue_confirmed_codex_turn(
     let Some(config) = Config::load(home)? else {
         return Ok(false);
     };
-    let id = codex_stop_key(Some(&session), Some(&turn))
-        .context("confirmed Codex turn has no identity")?;
+    let (id, namespace) = match tool {
+        Tool::Codex => (
+            codex_stop_key(Some(&session), Some(&turn))
+                .context("confirmed Codex turn has no identity")?,
+            "codex-stops",
+        ),
+        Tool::OpenCode => (
+            crate::opencode::completion_id(&session, &turn),
+            "opencode-completions",
+        ),
+        _ => anyhow::bail!("unsupported confirmed trace tool"),
+    };
     let event = Event {
         schema_version: 1,
         id,
-        tool: Tool::Codex.key().into(),
+        tool: tool.key().into(),
         frontend,
         kind: "turn.completed".into(),
         device_name: config.device_name,
@@ -221,7 +232,7 @@ pub(crate) fn queue_confirmed_codex_turn(
         message: None,
         message_truncated: false,
     };
-    enqueue_once(home, config.relay, event, id, "codex-stops")?;
+    enqueue_once(home, config.relay, event, id, namespace)?;
     Ok(true)
 }
 

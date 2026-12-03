@@ -56,7 +56,7 @@ export type TraceRequest = {
   scope: TraceScope; minutes: number; end: number | null; group: string;
   older: TraceCursor | null; known_revision: number | null
 }
-export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'plugin' | 'acp'
+export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'opencode_stream' | 'plugin' | 'acp'
 export type CaptureKey = { client: string; source: CaptureSource; action: string }
 export type CaptureDecision = { capture: boolean; notify: boolean }
 export type CaptureRule = { key: CaptureKey; decision: CaptureDecision }
@@ -65,7 +65,7 @@ export type CaptureState = { revision: number; rules: CaptureRule[]; can_rollbac
 export type Capability = {
   key: CaptureKey; native: string; zh: string; en: string
   condition_zh: string; condition_en: string
-  evidence: 'runtime_inventory' | 'local_replay' | 'adapter_implemented' | 'protocol_reference' | 'requires_synchronous_hook'
+  evidence: 'runtime_inventory' | 'local_replay' | 'native_local' | 'adapter_implemented' | 'protocol_reference' | 'requires_synchronous_hook'
   editable: boolean; notify: boolean
 }
 export type CaptureConfiguration = {

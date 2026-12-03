@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod grok;
 pub mod hooks;
 pub mod opencode;
+pub mod opencode_stream;
 pub mod queue;
 pub mod trace;
 pub mod trace_query;
