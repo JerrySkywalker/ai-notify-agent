@@ -393,7 +393,7 @@ pub fn capture(
                 "cwd": env::current_dir().ok().map(|path| path.to_string_lossy().into_owned()),
             }))?;
             let frontend =
-                frontend.or_else(|| Frontend::new("cursor-ide".into(), "Cursor IDE".into()).ok());
+                frontend.or_else(|| Frontend::new("cursor-ide".into(), "Grok Build".into()).ok());
             if queue::capture_with_identity(
                 home,
                 Tool::CursorIde,

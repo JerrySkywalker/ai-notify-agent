@@ -141,20 +141,14 @@ pub(crate) fn capture_with_identity(
     let Some(config) = Config::load(home)? else {
         return Ok(None);
     };
-    let mut json = Vec::new();
-    input.take(HOOK_LIMIT + 1).read_to_end(&mut json)?;
-    if json.len() as u64 > HOOK_LIMIT {
-        bail!("hook payload exceeded local input limit");
-    }
-    let json = json.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&json);
-    let hook: Hook = serde_json::from_slice(json).context("invalid Stop hook payload")?;
+    let hook: Hook = read_hook_input(input).context("invalid Stop hook payload")?;
     if hook.hook_event_name != "Stop" {
         return Ok(None);
     }
     let body = hook
         .last_assistant_message
         .filter(|text| config.include_message && !text.trim().is_empty());
-    let truncated = body.as_ref().is_some_and(|body| body.len() > BODY_LIMIT);
+    let (message, message_truncated) = forwarded_body(body, config.summary_only);
     let codex_key = if identity.is_none() && matches!(tool, Tool::Codex) {
         codex_stop_key(hook.session_id.as_deref(), hook.turn_id.as_deref())
     } else {
@@ -177,17 +171,34 @@ pub(crate) fn capture_with_identity(
             .map(|part| limit(part.into(), 512)),
         session_id: hook.session_id.map(|value| limit(value, 512)),
         turn_id: hook.turn_id.map(|value| limit(value, 512)),
-        message: body.map(|text| limit(text, BODY_LIMIT)),
-        message_truncated: truncated,
+        message,
+        message_truncated,
     };
     let id = match codex_key {
         Some(key) => enqueue_once(home, config.relay, event, key, "codex-stops")?,
         None if matches!(tool, Tool::OpenCode) && identity.is_some() => {
             enqueue_once(home, config.relay, event, id, "opencode-completions")?
         }
+        None if matches!(tool, Tool::AgyCli | Tool::GrokBuild | Tool::CopilotCli)
+            && identity.is_some() =>
+        {
+            enqueue_once(home, config.relay, event, id, "terminal-completions")?
+        }
         None => enqueue(home, config.relay, event)?,
     };
     Ok(Some(id))
+}
+
+pub(crate) fn read_hook_input<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
+    let mut bytes = Vec::new();
+    input.take(HOOK_LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= HOOK_LIMIT,
+        "hook payload exceeded local input limit"
+    );
+    Ok(serde_json::from_slice(
+        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
+    )?)
 }
 
 fn codex_stop_key(session: Option<&str>, turn: Option<&str>) -> Option<Uuid> {
@@ -296,6 +307,7 @@ pub fn complete_job(
     let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, namespace.to_string().as_bytes());
     let frontend = Frontend::new(producer, label.into())?;
     let body = (config.include_message && !body.trim().is_empty()).then_some(body);
+    let (message, message_truncated) = forwarded_body(body, config.summary_only);
     let event = Event {
         schema_version: 1,
         id,
@@ -307,8 +319,8 @@ pub fn complete_job(
         project: None,
         session_id: Some(job_id),
         turn_id: None,
-        message_truncated: body.as_ref().is_some_and(|text| text.len() > BODY_LIMIT),
-        message: body.map(|body| limit(body, BODY_LIMIT)),
+        message_truncated,
+        message,
     };
     enqueue_once(home, config.relay, event, id, "background-completions")
 }
@@ -344,8 +356,86 @@ fn pending_path(home: &Home, event: &Event) -> PathBuf {
 fn enqueue(home: &Home, relay: String, event: Event) -> Result<Uuid> {
     let path = pending_path(home, &event);
     let id = event.id;
-    write_json(&path, &Pending { relay, event })?;
+    let pending = Pending { relay, event };
+    if let Some(limit) = spool_limit()? {
+        let _lease = spool_lease(home)?;
+        let bytes = serde_json::to_vec_pretty(&pending)?;
+        if usage(&files(&home.queue_path())?)?
+            + usage(&files(&home.0.join("rejected"))?)?
+            + bytes.len() as u64
+            > limit
+        {
+            bail!("local spool is full; queued and rejected events were kept");
+        }
+        crate::config::atomic_write(&path, &bytes)?;
+    } else {
+        write_json(&path, &pending)?;
+    }
     Ok(id)
+}
+
+fn spool_limit() -> Result<Option<u64>> {
+    let Some(raw) = std::env::var_os("AINOTIFY_MAX_SPOOL_BYTES") else {
+        return Ok(None);
+    };
+    let value = raw
+        .to_str()
+        .unwrap_or("")
+        .parse::<u64>()
+        .context("invalid AINOTIFY_MAX_SPOOL_BYTES")?;
+    anyhow::ensure!(
+        value >= 4096,
+        "AINOTIFY_MAX_SPOOL_BYTES must be at least 4096"
+    );
+    Ok(Some(value))
+}
+
+fn spool_lease(home: &Home) -> Result<File> {
+    private_dir(&home.0)?;
+    let lease = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.0.join("spool.lock"))?;
+    lease.lock()?;
+    Ok(lease)
+}
+
+fn usage(paths: &[PathBuf]) -> Result<u64> {
+    paths
+        .iter()
+        .try_fold(0_u64, |count, path| match fs::metadata(path) {
+            Ok(file) => Ok(count.saturating_add(file.len())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(count),
+            Err(err) => Err(err.into()),
+        })
+}
+
+pub fn resolve_rejected(home: &Home, id: Uuid, retry: bool) -> Result<()> {
+    let _lease = spool_lease(home)?;
+    let suffix = format!("-{id}.json");
+    let path = files(&home.0.join("rejected"))?
+        .into_iter()
+        .find(|file| {
+            file.file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.ends_with(&suffix))
+        })
+        .context("no rejected event with that ID")?;
+    if retry {
+        let pending = read_json::<Pending>(&path)?.context("invalid rejected event")?;
+        let configured = Config::load(home)?.context("configure a Relay first")?;
+        anyhow::ensure!(
+            pending.relay == configured.relay,
+            "event belongs to a different Relay"
+        );
+        private_dir(&home.queue_path())?;
+        fs::hard_link(&path, pending_path(home, &pending.event))
+            .context("restore rejected event to spool")?;
+    }
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 fn project_name(path: &str) -> Option<&str> {
@@ -353,6 +443,26 @@ fn project_name(path: &str) -> Option<&str> {
         .rsplit(['/', '\\'])
         .next()
         .filter(|part| !part.is_empty())
+}
+
+fn forwarded_body(body: Option<String>, summary_only: bool) -> (Option<String>, bool) {
+    let Some(mut body) = body else {
+        return (None, false);
+    };
+    if summary_only {
+        let mut preview = body
+            .split_whitespace()
+            .flat_map(|word| word.chars().chain([' ']));
+        let mut summary: String = preview.by_ref().take(240).collect();
+        let truncated = preview.any(|character| !character.is_whitespace());
+        summary.truncate(summary.trim_end().len());
+        return (Some(summary), truncated);
+    }
+    let truncated = body.len() > BODY_LIMIT;
+    if truncated {
+        body = limit(body, BODY_LIMIT);
+    }
+    (Some(body), truncated)
 }
 
 pub(crate) fn limit(mut text: String, max: usize) -> String {
@@ -374,17 +484,26 @@ pub(crate) fn now() -> i64 {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Status {
     pub pending: usize,
     pub rejected: usize,
     pub last_sent_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub pending_bytes: u64,
+    pub rejected_bytes: u64,
+    pub limit_bytes: Option<u64>,
 }
 
 pub fn status(home: &Home) -> Result<Status> {
     let mut status: Status = read_json(&home.status_path())?.unwrap_or_default();
-    status.pending = files(&home.queue_path())?.len();
-    status.rejected = files(&home.0.join("rejected"))?.len();
+    let pending = files(&home.queue_path())?;
+    let rejected = files(&home.0.join("rejected"))?;
+    status.pending = pending.len();
+    status.rejected = rejected.len();
+    status.pending_bytes = usage(&pending)?;
+    status.rejected_bytes = usage(&rejected)?;
+    status.limit_bytes = spool_limit()?;
     Ok(status)
 }
 
@@ -455,12 +574,31 @@ impl Worker {
             if sent >= 32 {
                 break;
             }
-            let request = http
+            let mut response = match http
                 .post(format!("{}/v1/events", config.relay))
+                .config()
+                .http_status_as_error(false)
+                .build()
                 .header("Authorization", format!("Bearer {token}"))
-                .send_json(&pending.event);
-            match request {
-                Ok(response) if matches!(response.status().as_u16(), 200 | 201) => {
+                .send_json(&pending.event)
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    failure = Some("relay not reachable; events remain queued".to_owned());
+                    break;
+                }
+            };
+            let code = response.status().as_u16();
+            // Older Relays used 507 for this individual event limit. Other 507s can recover.
+            let legacy_payload_budget = code == 507
+                && response
+                    .body_mut()
+                    .with_config()
+                    .limit(1024)
+                    .read_json::<serde_json::Value>()
+                    .is_ok_and(|body| body["error"] == "event exceeds stored payload budget");
+            match code {
+                200 | 201 => {
                     let confirmed = now();
                     let mut record = DeliveryRecord::queued(pending.event);
                     record.state = DeliveryState::Acknowledged;
@@ -473,7 +611,7 @@ impl Worker {
                     sent += 1;
                     status.last_sent_ms = Some(confirmed);
                 }
-                Err(ureq::Error::StatusCode(code @ (400 | 409 | 413 | 415 | 422))) => {
+                code if legacy_payload_budget || matches!(code, 400 | 409 | 413 | 415 | 422) => {
                     let error = format!("relay rejected an event (HTTP {code})");
                     let mut record = DeliveryRecord::queued(pending.event);
                     record.state = DeliveryState::Rejected;
@@ -485,12 +623,8 @@ impl Worker {
                     self.reject(&path)?;
                     failure = Some(error);
                 }
-                Err(ureq::Error::StatusCode(code)) => {
-                    failure = Some(format!("relay returned HTTP {code}; events remain queued"));
-                    break;
-                }
                 _ => {
-                    failure = Some("relay not reachable; events remain queued".to_owned());
+                    failure = Some(format!("relay returned HTTP {code}; events remain queued"));
                     break;
                 }
             }
@@ -549,6 +683,104 @@ pub fn check_connection(config: &Config) -> Result<String> {
         bail!("unexpected relay response");
     }
     Ok(result.body_mut().read_json::<Identity>()?.device_id)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EnrollmentInvitation {
+    pub code: String,
+    pub expires_at_ms: i64,
+}
+
+pub fn create_phone_invitation(
+    config: &Config,
+    admin: &str,
+    inbox: bool,
+) -> Result<EnrollmentInvitation> {
+    if !(24..=512).contains(&admin.len()) || !admin.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("enter a valid Relay enrollment administrator token");
+    }
+    let mut response = client(&config.relay)
+        .post(format!("{}/v1/enrollment/invitations", config.relay))
+        .header("Authorization", format!("Bearer {admin}"))
+        .send_json(serde_json::json!({"role": if inbox { "inbox" } else { "reader" }}))
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(status) => {
+                anyhow::anyhow!("Relay enrollment failed (HTTP {status})")
+            }
+            _ => anyhow::anyhow!("Relay enrollment endpoint is unreachable"),
+        })?;
+    let invitation = response
+        .body_mut()
+        .with_config()
+        .limit(4096)
+        .read_json::<EnrollmentInvitation>()?;
+    if invitation.code.len() != 64 || !invitation.code.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("Relay returned an invalid invitation");
+    }
+    Ok(invitation)
+}
+
+pub type RelayManagementPayload = serde_json::Value;
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum RelayManagement {
+    Read,
+    Preview { payload: RelayManagementPayload },
+    Save { payload: RelayManagementPayload },
+    Devices,
+    Revoke { id: Uuid },
+}
+
+pub fn manage_relay(
+    config: &Config,
+    admin: &str,
+    action: RelayManagement,
+) -> Result<RelayManagementPayload> {
+    if !(24..=512).contains(&admin.len()) || !admin.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("enter a valid Relay management token");
+    }
+    let url = format!("{}/v1/admin", config.relay);
+    let authorization = format!("Bearer {admin}");
+    let agent = client(&config.relay);
+    let response = match action {
+        RelayManagement::Read => agent
+            .get(format!("{url}/settings"))
+            .header("Authorization", &authorization)
+            .call(),
+        RelayManagement::Preview { payload } => agent
+            .post(format!("{url}/settings/preview"))
+            .header("Authorization", &authorization)
+            .send_json(payload),
+        RelayManagement::Save { payload } => agent
+            .put(format!("{url}/settings"))
+            .header("Authorization", &authorization)
+            .send_json(payload),
+        RelayManagement::Devices => agent
+            .get(format!("{url}/devices"))
+            .header("Authorization", &authorization)
+            .call(),
+        RelayManagement::Revoke { id } => agent
+            .post(format!("{url}/devices/{id}/revoke"))
+            .header("Authorization", &authorization)
+            .send_empty(),
+    };
+    let mut response = response.map_err(|error| match error {
+        ureq::Error::StatusCode(409) => {
+            anyhow::anyhow!("Relay settings changed. Reload before applying.")
+        }
+        ureq::Error::StatusCode(428) => {
+            anyhow::anyhow!("Cleanup impact changed. Preview before applying.")
+        }
+        ureq::Error::StatusCode(status) => anyhow::anyhow!("Relay management HTTP {status}"),
+        _ => anyhow::anyhow!("Relay management endpoint is unreachable"),
+    })?;
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(128 * 1024)
+        .read_json()?)
 }
 
 fn client(relay: &str) -> ureq::Agent {

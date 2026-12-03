@@ -29,8 +29,22 @@ enum Command {
         relay: String,
         #[arg(long)]
         include_message: bool,
+        #[arg(long)]
+        summary_only: bool,
     },
     Doctor,
+    /// Inspect the local pending and rejected spool
+    Queue,
+    /// Retry a rejected event for the configured Relay
+    RetryRejected {
+        id: uuid::Uuid,
+    },
+    /// Delete a rejected event by its ID
+    DiscardRejected {
+        id: uuid::Uuid,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     Run {
         #[arg(long)]
         once: bool,
@@ -97,14 +111,24 @@ fn main() -> Result<()> {
         None => Home::discover()?,
     };
     match args.command {
+        Command::Queue => println!("{}", serde_json::to_string_pretty(&queue::status(&home)?)?),
+        Command::RetryRejected { id } => queue::resolve_rejected(&home, id, true)?,
+        Command::DiscardRejected { id, confirm } => {
+            anyhow::ensure!(confirm, "confirm the discard");
+            queue::resolve_rejected(&home, id, false)?;
+        }
         Command::Configure {
             name,
             relay,
             include_message,
+            summary_only,
         } => {
             let mut token = String::new();
             io::stdin().take(1025).read_to_string(&mut token)?;
-            Config::new(&name, &relay, token.trim(), include_message)?.save(&home)?;
+            let mut config =
+                Config::new(&name, &relay, token.trim(), include_message || summary_only)?;
+            config.summary_only = summary_only;
+            config.save(&home)?;
             println!("Settings saved");
         }
         Command::Doctor => {
@@ -211,6 +235,13 @@ fn main() -> Result<()> {
                     ai_notify_agent::copilot::capture(&home, source, input)
                 } else if matches!(tool, Tool::OpenCode) {
                     ai_notify_agent::opencode::capture(&home, source, input)
+                } else if matches!(tool, Tool::AgyCli) {
+                    let event = event
+                        .as_deref()
+                        .context("Antigravity hook requires --event")?;
+                    ai_notify_agent::agy::capture(&home, source, event, input)
+                } else if matches!(tool, Tool::GrokBuild) {
+                    ai_notify_agent::grok::capture(&home, source, input)
                 } else {
                     queue::capture(&home, tool, source, input).map(|_| ())
                 }
@@ -218,8 +249,17 @@ fn main() -> Result<()> {
             if result.is_err() {
                 queue::capture_error(&home);
             }
-            if matches!(tool, Tool::Codex | Tool::CursorIde | Tool::CopilotCli) {
+            if matches!(
+                tool,
+                Tool::Codex | Tool::CursorIde | Tool::CopilotCli | Tool::GrokBuild
+            ) {
                 println!("{{}}");
+            } else if matches!(tool, Tool::AgyCli) {
+                if event.as_deref() == Some("stop") {
+                    println!(r#"{{"decision":"allow"}}"#);
+                } else {
+                    println!("{{}}");
+                }
             }
         }
     }

@@ -50,6 +50,8 @@ pub struct Config {
     pub device_name: String,
     pub relay: String,
     pub include_message: bool,
+    #[serde(default)]
+    pub summary_only: bool,
     token: Vec<u8>,
 }
 
@@ -68,6 +70,7 @@ impl Config {
             device_name: name.into(),
             relay,
             include_message,
+            summary_only: false,
             token: protect(token.as_bytes())?,
         })
     }

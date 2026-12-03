@@ -64,7 +64,7 @@ fn show_main(app: &AppHandle, page: Option<&str>) -> tauri::Result<()> {
         window
     } else {
         let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title("AINotify")
+            .title(&app.package_info().name)
             .decorations(!cfg!(target_os = "windows"))
             .inner_size(1070.0, 700.0)
             .min_inner_size(460.0, 400.0)
@@ -297,7 +297,13 @@ fn create_tray(app: &AppHandle, home: Home) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let home = Home::discover()?;
+    let context = tauri::generate_context!();
+    let mut home = Home::discover()?;
+    if context.config().identifier == "com.ainotify.desktop.dev"
+        && std::env::var_os("AINOTIFY_HOME").is_none()
+    {
+        home.0.set_file_name("AINotify Dev");
+    }
     let args: Vec<_> = std::env::args().collect();
     let minimized = args.iter().any(|arg| arg == "--minimized");
     let show =
@@ -319,6 +325,8 @@ fn run() -> Result<()> {
             commands::change_hook,
             commands::save_connection,
             commands::check_connection,
+            commands::create_phone_invitation,
+            commands::manage_relay,
             commands::save_appearance,
             commands::send_test,
             take_navigation,
@@ -343,7 +351,7 @@ fn run() -> Result<()> {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())?;
+        .build(context)?;
     app.run(|_, event| {
         if let RunEvent::ExitRequested {
             code: None, api, ..

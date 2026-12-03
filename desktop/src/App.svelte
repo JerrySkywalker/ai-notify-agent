@@ -3,6 +3,8 @@
   import { bridge, native, type Appearance, type Delivery, type HookStatus, type Page, type Snapshot } from './bridge'
   import { en, zh } from './i18n'
   import TitleBar from './TitleBar.svelte'
+  import RelayManagement from './RelayManagement.svelte'
+  import { toDataURL } from 'qrcode'
 
   const tray = new URLSearchParams(window.location.search).has('tray')
   const windowsChrome = native && navigator.userAgent.includes('Windows')
@@ -26,7 +28,14 @@
   let name = $state('')
   let url = $state('')
   let token = $state('')
+  let inviteExpanded = $state(false)
+  let enrollAdmin = $state('')
+  let grantInbox = $state(false)
+  let invitation = $state<{ image: string; expires: number }>()
+  let inviteRequest = 0
+  let inviteTimer: number | undefined
   let forward = $state(false)
+  let summaryOnly = $state(false)
   let autostart = $state(false)
   let verification = $state<{ device_id: string; checked_at_ms: number }>()
   let selectedEvent = $state<Delivery>()
@@ -36,7 +45,8 @@
   let ready = $derived(Boolean(data?.connection))
   let edited = $derived(!data?.connection ||
     name !== data.connection.device_name || url !== data.connection.relay ||
-    forward !== data.connection.include_message || Boolean(token.trim()))
+    forward !== data.connection.include_message ||
+    (forward && summaryOnly) !== data.connection.summary_only || Boolean(token.trim()))
   let verified = $derived(Boolean(verification) && !edited)
   let booting = true
   let refreshing = false
@@ -51,9 +61,9 @@
     return new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en-US', options).format(milliseconds)
   }
 
-  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': 'Cursor IDE', 'copilot-cli': 'GitHub Copilot CLI', opencode: 'OpenCode', manual: t.testEvent }[key] ?? key)
-  const hookInitial = (key: string) => ({ codex: 'C', 'cursor-ide': 'U', 'claude-code': 'A', opencode: 'O' }[key] ?? '?')
-  const hookHelp = (key: string) => ({ codex: t.codexAuth, opencode: t.openCodeHelp }[key] ?? t.authorization)
+  const toolName = (key: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code', 'cursor-ide': t.grokCompat, 'grok-build': 'Grok Build Terminal', 'agy-cli': 'Antigravity CLI (agy)', 'copilot-cli': 'GitHub Copilot CLI', opencode: 'OpenCode', manual: t.testEvent }[key] ?? key)
+  const hookInitial = (key: string) => ({ codex: 'C', 'cursor-ide': 'G', 'grok-build': 'G', 'agy-cli': 'A', opencode: 'O' }[key] ?? '?')
+  const hookHelp = (key: string) => ({ codex: t.codexAuth, opencode: t.openCodeHelp, 'cursor-ide': t.grokCompatHelp, 'grok-build': t.grokTerminalHelp, 'agy-cli': t.agyHelp }[key] ?? t.authorization)
   const eventName = (event: Delivery) => event.frontend?.label ?? toolName(event.tool)
   const deliveryLabel = (state: Delivery['state']) =>
     state === 'acknowledged' ? t.acknowledged : state === 'rejected' ? t.rejected : t.waiting
@@ -71,6 +81,7 @@
         name = snapshot.connection?.device_name ?? ''
         url = snapshot.connection?.relay ?? ''
         forward = snapshot.connection?.include_message ?? false
+        summaryOnly = snapshot.connection?.summary_only ?? false
         if (native) {
           try { autostart = await bridge.autostartStatus() } catch { autostart = false }
         }
@@ -105,6 +116,7 @@
       disposed = true
       unlisten?.()
       window.clearInterval(poll)
+      window.clearTimeout(inviteTimer)
       scheme.removeEventListener('change', setScheme)
     }
   })
@@ -112,8 +124,46 @@
   async function go(target: Page) {
     if (tray) return bridge.navigate(target)
     page = target
+    setInviteExpanded(false)
     feedback = undefined
     if (target === 'hooks') await refreshHooks()
+  }
+
+  function clearInvitation() {
+    window.clearTimeout(inviteTimer)
+    invitation = undefined
+  }
+
+  function setInviteExpanded(open: boolean) {
+    inviteExpanded = open
+    if (!open) {
+      inviteRequest++
+      enrollAdmin = ''
+      grantInbox = false
+      clearInvitation()
+    }
+  }
+
+  async function invitePhone() {
+    const saved = data?.connection
+    const admin = enrollAdmin.trim()
+    if (!inviteExpanded || !saved || edited || busy || !admin) return
+    const request = ++inviteRequest
+    busy = 'invite'
+    clearInvitation()
+    enrollAdmin = ''
+    try {
+      const issued = await bridge.createPhoneInvitation(admin, grantInbox)
+      if (request !== inviteRequest) return
+      const code = 'ainotify-enroll:v1?' + new URLSearchParams({ relay: saved.relay, code: issued.code }).toString()
+      const image = await toDataURL(code, { width: 256, margin: 4, errorCorrectionLevel: 'M' })
+      if (request === inviteRequest && issued.expires_at_ms > Date.now()) {
+        invitation = { image, expires: issued.expires_at_ms }
+        inviteTimer = window.setTimeout(clearInvitation, issued.expires_at_ms - Date.now())
+      }
+    } catch (error) {
+      if (request === inviteRequest) feedback = { text: t.inviteFailed, detail: errorMessage(error), error: true }
+    } finally { busy = '' }
   }
 
   async function refreshHooks() {
@@ -136,7 +186,7 @@
     busy = 'save'
     verification = undefined
     try {
-      const saved = await bridge.saveConnection({ device_name: name, relay: url, include_message: forward, token })
+      const saved = await bridge.saveConnection({ device_name: name, relay: url, include_message: forward, summary_only: forward && summaryOnly, token })
       name = saved.device_name
       url = saved.relay
       token = ''
@@ -300,6 +350,10 @@
               </div>
             </div>
           {/each}
+          <div class="hook-row">
+            <div class="hook-id"><div class="event-icon">C</div><div><h3>GitHub Copilot CLI</h3><p>{t.copilotProject}</p></div></div>
+            <div class="hook-meta"><code>ai-notify-agent --home &lt;collector-dir&gt; hooks install copilot-cli</code><p>{t.copilotHookHelp}</p></div>
+          </div>
         </section>
       {:else if page === 'connection'}
         <form class="surface settings" onsubmit={(event) => { event.preventDefault(); void save() }}>
@@ -308,6 +362,9 @@
           <label>{t.relay}<input required bind:value={url} type="url" autocomplete="off" placeholder="https://relay.example.org" /></label>
           <label>{t.token}<input bind:value={token} type="password" autocomplete="new-password" placeholder={ready ? t.storedToken : t.tokenHint} /></label>
           <label class="toggle"><input type="checkbox" bind:checked={forward} /><span><strong>{t.forward}</strong><small>{t.forwardHelp}</small></span></label>
+          {#if forward}
+            <label class="toggle"><input type="checkbox" bind:checked={summaryOnly} /><span>{t.summaryOnly}</span></label>
+          {/if}
           {#if native}
             <label class="toggle"><input type="checkbox" checked={autostart} disabled={busy === 'autostart'} onchange={(event) => void toggleAutostart(event.currentTarget.checked)} /><span><strong>{t.autostart}</strong><small>{t.autostartHelp}</small></span></label>
           {/if}
@@ -319,6 +376,30 @@
             </div>
           {/if}
         </form>
+        {#if native && ready}
+          {#if data?.connection}
+            {#key data.connection.relay}
+              <RelayManagement relay={data.connection.relay} {chinese} />
+            {/key}
+          {/if}
+          <section class="surface settings">
+            <button class="invite-disclosure" type="button" aria-expanded={inviteExpanded} aria-controls="phone-invite" onclick={() => setInviteExpanded(!inviteExpanded)}>
+              {t.phoneInvite}<span aria-hidden="true">{inviteExpanded ? '▾' : '›'}</span>
+            </button>
+            <div id="phone-invite" class="invite-body" hidden={!inviteExpanded}>
+              {#if inviteExpanded}
+                <label>{t.enrollToken}<input type="password" bind:value={enrollAdmin} autocomplete="off" /></label>
+                <label class="toggle"><input type="checkbox" bind:checked={grantInbox} /><span>{t.enrollInbox}</span></label>
+                <div class="form-actions"><button class="secondary" type="button" onclick={invitePhone} disabled={edited || Boolean(busy) || !enrollAdmin.trim()}>{t.createInvite}</button></div>
+                {#if invitation}
+                  <img src={invitation.image} width="224" height="224" alt={t.createInvite} />
+                  <p>{t.inviteExpiry} {time(invitation.expires)}</p>
+                  <div class="form-actions"><button class="secondary" type="button" onclick={clearInvitation}>{t.hideInvite}</button></div>
+                {/if}
+              {/if}
+            </div>
+          </section>
+        {/if}
       {:else}
         <div class="appearance-grid">
           <section class="surface options">

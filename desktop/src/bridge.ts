@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 
 export type Page = 'activity' | 'hooks' | 'connection' | 'appearance'
 export type Appearance = { language: number; theme: number; accent: number }
-export type Connection = { device_name: string; relay: string; include_message: boolean }
+export type Connection = { device_name: string; relay: string; include_message: boolean; summary_only: boolean }
 export type Delivery = {
   id: string
   tool: string
@@ -26,19 +26,20 @@ type WriterCheck = { device_id: string; checked_at_ms: number }
 export const native = isTauri()
 const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000
 const mock: Snapshot = {
-  connection: { device_name: 'SKYFORGE-01', relay: 'https://relay.example.org', include_message: true },
+  connection: { device_name: 'SKYFORGE-01', relay: 'https://relay.example.org', include_message: true, summary_only: false },
   status: { pending: 1, rejected: 0, last_sent_ms: minutesAgo(8), last_error: null },
   activity: [
     { id: '46e790b1-5a56-405d-8957-2f9df33a7435', tool: 'codex', frontend: { id: 'codex-cli', label: 'Codex CLI' }, occurred_at_ms: minutesAgo(2), state: 'queued', acknowledged_at_ms: null, error: null },
-    { id: 'efc6432b-bb81-4c46-b54f-2fe2ae0b6701', tool: 'claude-code', frontend: { id: 'claude-terminal', label: 'Claude Code' }, occurred_at_ms: minutesAgo(8), state: 'acknowledged', acknowledged_at_ms: minutesAgo(8), error: null },
+    { id: 'efc6432b-bb81-4c46-b54f-2fe2ae0b6701', tool: 'agy-cli', frontend: { id: 'agy-cli', label: 'Antigravity CLI' }, occurred_at_ms: minutesAgo(8), state: 'acknowledged', acknowledged_at_ms: minutesAgo(8), error: null },
     { id: '55f038b4-fb2e-4acf-b08e-1feea9bfe50a', tool: 'manual', frontend: null, occurred_at_ms: minutesAgo(22), state: 'acknowledged', acknowledged_at_ms: minutesAgo(22), error: null }
   ],
   appearance: { language: 0, theme: 0, accent: 0 }, capture_error: false,
 }
 const mockHooks: HookStatus[] = [
   { tool: 'codex', path: '~/.codex/hooks.json', installed: true, error: null },
-  { tool: 'claude-code', path: '~/.claude/settings.json', installed: false, error: null },
   { tool: 'cursor-ide', path: '~/.cursor/hooks.json', installed: false, error: null },
+  { tool: 'grok-build', path: '~/.grok/hooks/ainotify.json', installed: false, error: null },
+  { tool: 'agy-cli', path: '~/.gemini/config/hooks.json', installed: false, error: null },
   { tool: 'opencode', path: '~/.config/opencode/plugins/ainotify.js', installed: false, error: null }
 ]
 let previewPage: Page | null = null
@@ -53,11 +54,13 @@ export const bridge = {
   },
   saveConnection: async (input: Connection & { token: string }): Promise<Connection> => {
     if (native) return invoke('save_connection', { input })
-    const { device_name, relay, include_message } = input
-    mock.connection = { device_name, relay, include_message }
+    const { device_name, relay, include_message, summary_only } = input
+    mock.connection = { device_name, relay, include_message, summary_only }
     return mock.connection
   },
   checkConnection: async (): Promise<WriterCheck> => native ? invoke('check_connection') : { device_id: 'preview-device', checked_at_ms: Date.now() },
+  createPhoneInvitation: (admin: string, inbox: boolean): Promise<{ code: string; expires_at_ms: number }> =>
+    invoke('create_phone_invitation', { admin, inbox }),
   saveAppearance: async (appearance: Appearance): Promise<void> => {
     if (native) return invoke('save_appearance', { appearance })
     mock.appearance = { ...appearance }

@@ -16,16 +16,21 @@ pub enum Tool {
     Codex,
     ClaudeCode,
     CursorIde,
+    GrokBuild,
+    #[value(alias = "agy")]
+    AgyCli,
     CopilotCli,
     #[value(name = "opencode")]
     OpenCode,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Codex,
         Tool::ClaudeCode,
         Tool::CursorIde,
+        Tool::GrokBuild,
+        Tool::AgyCli,
         Tool::CopilotCli,
         Tool::OpenCode,
     ];
@@ -35,6 +40,8 @@ impl Tool {
             Tool::Codex => "codex",
             Tool::ClaudeCode => "claude-code",
             Tool::CursorIde => "cursor-ide",
+            Tool::GrokBuild => "grok-build",
+            Tool::AgyCli => "agy-cli",
             Tool::CopilotCli => "copilot-cli",
             Tool::OpenCode => "opencode",
         }
@@ -44,7 +51,9 @@ impl Tool {
         match self {
             Tool::Codex => "Codex",
             Tool::ClaudeCode => "Claude Code",
-            Tool::CursorIde => "Cursor IDE",
+            Tool::CursorIde => "Grok Build (Cursor-compatible)",
+            Tool::GrokBuild => "Grok Build Terminal",
+            Tool::AgyCli => "Antigravity CLI (agy)",
             Tool::CopilotCli => "GitHub Copilot CLI",
             Tool::OpenCode => "OpenCode",
         }
@@ -55,6 +64,17 @@ impl Tool {
             Tool::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
             Tool::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
             Tool::CursorIde => return crate::cursor::settings(home),
+            Tool::GrokBuild => {
+                let dir = home.map(Path::to_owned).or_else(|| {
+                    env::var_os("GROK_HOME").map(|value| PathBuf::from(value).join("hooks"))
+                });
+                let dir = match dir {
+                    Some(dir) => dir,
+                    None => user_home()?.join(".grok/hooks"),
+                };
+                return Ok(dir.join("ainotify.json"));
+            }
+            Tool::AgyCli => return crate::agy::settings(home),
             Tool::CopilotCli => return crate::copilot::settings(home),
             Tool::OpenCode => return crate::opencode::settings(home),
         };
@@ -68,6 +88,13 @@ impl Tool {
         };
         Ok(dir.join(filename))
     }
+}
+
+pub(crate) fn user_home() -> Result<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    Ok(PathBuf::from(
+        env::var_os(key).context("cannot locate user home")?,
+    ))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -132,6 +159,9 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
     if matches!(tool, Tool::CursorIde) {
         return crate::cursor::update(path, home, binary, action);
     }
+    if matches!(tool, Tool::AgyCli) {
+        return crate::agy::update(path, home, binary, action);
+    }
     let root = match fs::read(path) {
         Ok(bytes) => {
             let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
@@ -161,21 +191,37 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .context("Stop hooks must be a JSON array")?;
+    let mut replacement = if let Action::Install(frontend) = &action {
+        let command = command(tool, home, binary, frontend.as_ref())?;
+        let mut handler = json!({"type": "command", "command": command});
+        if matches!(tool, Tool::Codex) {
+            handler["statusMessage"] = json!("AI Notify — Turn complete");
+        }
+        Some(handler)
+    } else {
+        None
+    };
     let mut found = false;
     for entry in stops.iter_mut() {
         if let Some(commands) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
             let before = commands.len();
-            commands.retain(|command| {
-                !command
+            commands.retain_mut(|command| {
+                let is_managed = command
                     .get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(owned)
-            });
-            if commands.len() != before {
-                found = true;
-                if commands.is_empty() {
-                    *entry = Value::Null;
+                    .is_some_and(owned);
+                if !is_managed {
+                    return true;
                 }
+                found = true;
+                if let Some(handler) = replacement.take() {
+                    *command = handler;
+                    return true;
+                }
+                false
+            });
+            if before > 0 && commands.is_empty() {
+                *entry = Value::Null;
             }
         }
     }
@@ -186,9 +232,8 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
     if matches!(action, Action::Remove) && !found {
         return Ok(false);
     }
-    if let Action::Install(frontend) = &action {
-        let command = command(tool, home, binary, frontend.as_ref())?;
-        stops.push(json!({"hooks": [{"type": "command", "command": command}]}));
+    if let Some(handler) = replacement {
+        stops.push(json!({"hooks": [handler]}));
     }
     if found && matches!(action, Action::Remove) && stops.is_empty() {
         hooks.remove("Stop");
@@ -204,7 +249,13 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
 const OWNER: &str = "--managed-ainotify-hook";
 
 #[cfg(windows)]
-fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) -> Result<String> {
+pub(crate) fn command_with_event(
+    tool: Tool,
+    home: &Home,
+    binary: &Path,
+    frontend: Option<&Frontend>,
+    event: Option<&str>,
+) -> Result<String> {
     let source = frontend
         .map(Frontend::argument)
         .transpose()?
@@ -219,10 +270,13 @@ fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) 
         Ok(format!("'{}'", path.replace('\'', "''")))
     }
 
+    let event = event
+        .map(|event| format!("--event={event} "))
+        .unwrap_or_default();
     let script = format!(
         "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
         $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-        [Console]::In.ReadToEnd() | & {} --home {} hook {} {source}{}; exit $LASTEXITCODE",
+        [Console]::In.ReadToEnd() | & {} --home {} hook {} {event}{source}{}; exit $LASTEXITCODE",
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
@@ -236,7 +290,13 @@ fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) 
 }
 
 #[cfg(not(windows))]
-fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) -> Result<String> {
+pub(crate) fn command_with_event(
+    tool: Tool,
+    home: &Home,
+    binary: &Path,
+    frontend: Option<&Frontend>,
+    event: Option<&str>,
+) -> Result<String> {
     let source = frontend
         .map(Frontend::argument)
         .transpose()?
@@ -248,8 +308,11 @@ fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) 
         }
         Ok(format!("'{}'", value.replace('\'', "'\\''")))
     }
+    let event = event
+        .map(|event| format!("--event={event} "))
+        .unwrap_or_default();
     Ok(format!(
-        "{} --home {} hook {} {source}{}",
+        "{} --home {} hook {} {event}{source}{}",
         quote(binary)?,
         quote(&home.0)?,
         tool.key(),
@@ -257,7 +320,11 @@ fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) 
     ))
 }
 
-fn owned(command: &str) -> bool {
+fn command(tool: Tool, home: &Home, binary: &Path, frontend: Option<&Frontend>) -> Result<String> {
+    command_with_event(tool, home, binary, frontend, None)
+}
+
+pub(crate) fn owned(command: &str) -> bool {
     #[cfg(windows)]
     {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -312,5 +379,36 @@ mod tests {
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn codex_upgrade_names_the_legacy_hook_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().to_owned());
+        let path = temp.path().join("hooks.json");
+        let binary = temp.path().join("ai-notify-agent");
+        let installed = command(Tool::Codex, &home, &binary, None).unwrap();
+        let unrelated = json!({"hooks": [{"type": "command", "command": "user-owned", "statusMessage": "User hook"}]});
+        let original = json!({
+            "description": "My hooks",
+            "hooks": {"Stop": [
+                {"hooks": [{"type": "command", "command": installed}]},
+                unrelated
+            ]}
+        });
+        fs::write(&path, original.to_string()).unwrap();
+
+        update(Tool::Codex, &path, &home, &binary, Action::Install(None)).unwrap();
+        let expected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(expected["description"], original["description"]);
+        assert_eq!(expected["hooks"]["Stop"][1], unrelated);
+        let managed = &expected["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(managed["statusMessage"], "AI Notify — Turn complete");
+        assert_eq!(managed["command"], installed);
+        assert!(managed.get("name").is_none());
+
+        let once = fs::read(&path).unwrap();
+        update(Tool::Codex, &path, &home, &binary, Action::Install(None)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), once);
     }
 }

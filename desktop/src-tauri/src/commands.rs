@@ -52,6 +52,7 @@ pub struct Connection {
     device_name: String,
     relay: String,
     include_message: bool,
+    summary_only: bool,
 }
 
 impl From<Config> for Connection {
@@ -60,6 +61,7 @@ impl From<Config> for Connection {
             device_name: config.device_name,
             relay: config.relay,
             include_message: config.include_message,
+            summary_only: config.summary_only,
         }
     }
 }
@@ -69,6 +71,8 @@ pub struct ConnectionInput {
     device_name: String,
     relay: String,
     include_message: bool,
+    #[serde(default)]
+    summary_only: bool,
     token: String,
 }
 
@@ -104,8 +108,46 @@ pub struct ConnectionCheck {
 
 type Reply<T> = std::result::Result<T, String>;
 
+#[tauri::command]
+pub async fn create_phone_invitation(
+    collector: State<'_, Collector>,
+    admin: String,
+    inbox: bool,
+) -> Reply<queue::EnrollmentInvitation> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || {
+            let config = Config::load(&home)?.context("save the Relay connection first")?;
+            queue::create_phone_invitation(&config, admin.trim(), inbox)
+        })
+        .await
+        .context("could not start the Relay request")
+        .and_then(|result| result),
+    )
+}
+
 fn reply<T>(result: Result<T>) -> Reply<T> {
     result.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn manage_relay(
+    collector: State<'_, Collector>,
+    relay: String,
+    admin: String,
+    action: queue::RelayManagement,
+) -> Reply<queue::RelayManagementPayload> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || {
+            let config = Config::load(&home)?.context("save the Relay connection first")?;
+            anyhow::ensure!(config.relay == relay, "the saved Relay address changed");
+            queue::manage_relay(&config, admin.trim(), action)
+        })
+        .await
+        .context("could not start the Relay request")
+        .and_then(|result| result),
+    )
 }
 
 #[tauri::command]
@@ -122,10 +164,11 @@ pub fn snapshot(collector: State<'_, Collector>) -> Reply<Snapshot> {
     })())
 }
 
-const DESKTOP_HOOKS: [Tool; 4] = [
+const DESKTOP_HOOKS: [Tool; 5] = [
     Tool::Codex,
-    Tool::ClaudeCode,
     Tool::CursorIde,
+    Tool::GrokBuild,
+    Tool::AgyCli,
     Tool::OpenCode,
 ];
 
@@ -205,12 +248,13 @@ pub fn save_connection(
         } else {
             input.token.trim()
         };
-        let config = Config::new(
+        let mut config = Config::new(
             &input.device_name,
             &input.relay,
             token,
             input.include_message,
         )?;
+        config.summary_only = input.include_message && input.summary_only;
         config.save(&collector.home)?;
         Ok(Connection::from(config))
     })())

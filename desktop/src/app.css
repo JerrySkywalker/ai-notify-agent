@@ -118,6 +118,9 @@ main { grid-row: 2; min-width: 0; overflow: auto; padding: 19px clamp(18px, 3.2v
 .event-status.rejected { color: var(--danger); }
 .event-time { color: var(--muted); font: 12px var(--mono); }
 .chevron { color: var(--dim); font-size: 19px; }
+.invite-disclosure { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0; background: none; border: 0; color: inherit; text-align: left; font-weight: 650; }
+.invite-disclosure span { color: var(--dim); font-size: 19px; }
+.invite-body:not([hidden]) { display: grid; gap: 12px; }
 .empty { border-top: 1px solid var(--line); padding: 26px 16px; text-align: center; color: var(--muted); }
 .empty strong { color: var(--text); }
 .empty p { margin-top: 6px; }

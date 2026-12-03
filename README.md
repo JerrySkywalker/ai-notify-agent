@@ -4,7 +4,7 @@ Rust collector for Codex, Claude Code, Cursor IDE and GitHub Copilot CLI. A main
 
 ## Windows
 
-Build with `cargo build --locked --release --bins`. Keep `ai-notify-desktop.exe` beside `ai-notify-agent.exe`. Open the desktop executable, then use **AINotify Settings** from the tray. Enter your device name, relay URL and writer token. Choose whether to include the last assistant reply. Save and install the Hooks you want.
+Build with `cargo build --locked --release --bins`. Keep `ai-notify-desktop.exe` beside `ai-notify-agent.exe`. Open the desktop executable, then use **AINotify Settings** from the tray. Enter your device name, relay URL and writer token. Choose event metadata, a 240-character summary, or the last assistant reply. Save and install the Hooks you want.
 
 Closing Settings hides the window and leaves the sender running. **Exit** stops sending. The next launch resumes pending messages. Writer credentials saved by the Windows app are protected with user-scoped DPAPI.
 
@@ -49,7 +49,13 @@ To run the agent as a background daemon on Linux:
 
 Use `hooks status` or `hooks remove` followed by the tool name for each integration. Codex may ask you to review and trust the new Hook. Use `--tool-home` for a specific configuration directory. Use `doctor` for connection and queue status and `test` to enqueue a test event.
 
-Each installation has a user-local settings and spool directory, configurable with `--home` or `AINOTIFY_HOME`. Queue files contain the final reply when forwarding is enabled. Events queued for an old relay stay bound to that destination. Use HTTPS except when testing a loopback relay.
+Each installation has a user-local settings and spool directory, configurable with `--home` or `AINOTIFY_HOME`. Queue files store the content allowed by the selected forwarding mode. Events queued for an old relay stay bound to that destination. Use HTTPS except when testing a loopback relay.
+
+Set `AINOTIFY_MAX_SPOOL_BYTES` to cap pending plus rejected event payloads for processes that capture hooks. A capture that would exceed the cap returns an error and keeps existing events. Run `ai-notify-agent queue` for counts and byte totals. Use `retry-rejected <event-id>` to requeue a failed event to its original Relay or `discard-rejected <event-id> --confirm` to remove it explicitly.
+
+A single event rejected for exceeding the Relay payload limit moves to the rejected queue while later events continue sending. The original event ID stays available for a retry after the Relay policy changes.
+
+Use `configure --summary-only` to send the 240-character preview from a CLI-managed collector. The Tauri desktop Connection page also creates one-time phone invitations with the Relay's enrollment administrator token.
 
 Run `scripts/local-ci.ps1` for the Windows build, lint and unit tests. The family runner checks the actual installed Hook command wrappers and the desktop tray/settings interaction.
 
