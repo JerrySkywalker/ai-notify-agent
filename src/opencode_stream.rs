@@ -1,3 +1,5 @@
+mod recover;
+
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read},
@@ -93,6 +95,7 @@ struct Observation<'a> {
     tool: Option<&'a str>,
     call: Option<&'a str>,
     distinct: bool,
+    source: Option<&'static str>,
 }
 
 impl<'a> Observation<'a> {
@@ -107,6 +110,7 @@ impl<'a> Observation<'a> {
             tool: None,
             call: None,
             distinct: false,
+            source: None,
         }
     }
 }
@@ -308,7 +312,7 @@ fn record(
         frontend: Some(frontend.clone()),
         kind: item.kind.to_owned(),
         native_event: native.to_owned(),
-        source: Some(api.source().to_owned()),
+        source: Some(item.source.unwrap_or_else(|| api.source()).to_owned()),
         frontend_basis: Some("explicit_binding".to_owned()),
         observed_at_ms: item.time.filter(|time| *time > 0).unwrap_or(now),
         collected_at_ms: Some(now),
@@ -383,6 +387,7 @@ pub fn watch(
     endpoint: &str,
     username: &str,
     password: Option<&str>,
+    resume: bool,
 ) -> Result<()> {
     let url = stream_url(endpoint, api)?;
     ensure!(
@@ -396,6 +401,14 @@ pub fn watch(
     let mut db = trace::writable(home)?;
     db.busy_timeout(Duration::from_secs(2))?;
     let frontend = client.frontend()?;
+    ensure!(
+        !resume || matches!(api, Api::V2),
+        "OpenCode recovery resume requires v2"
+    );
+    let mut recovery = match api {
+        Api::V2 => Some(recover::Recovery::open(home, &url, &frontend, resume)?),
+        Api::V1 => None,
+    };
     let http: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -404,12 +417,22 @@ pub fn watch(
         .http_status_as_error(false)
         .build()
         .into();
+    let mut recovery_pending = recovery.is_some();
     loop {
         let mut request = http.get(url.as_str()).header("Accept", "text/event-stream");
         if let Some(value) = &authorization {
             request = request.header("Authorization", value);
         }
         match request.call() {
+            Ok(response)
+                if response.status().is_server_error()
+                    || matches!(response.status().as_u16(), 408 | 429) =>
+            {
+                eprintln!(
+                    "OpenCode event stream temporarily unavailable (HTTP {})",
+                    response.status()
+                );
+            }
             Ok(mut response) => {
                 ensure!(
                     response.status() == 200
@@ -418,8 +441,12 @@ pub fn watch(
                     "OpenCode did not accept the event subscription (HTTP {})",
                     response.status()
                 );
+                if let Some(recovery) = &mut recovery {
+                    recovery_pending =
+                        !recovery.refresh(home, &mut db, &frontend, authorization.as_deref());
+                }
                 eprintln!("OpenCode event stream connected");
-                let mut active = HashMap::new();
+                let mut active: HashMap<String, Execution> = HashMap::new();
                 let read = frames(response.body_mut().as_reader(), |data| {
                     let Ok(event) = serde_json::from_slice::<Value>(data) else {
                         return Ok(());
@@ -433,7 +460,44 @@ pub fn watch(
                                 record(home, &mut db, api, &frontend, &native, item)?;
                             }
                         }
-                        Api::V2 => v2(home, &mut db, &frontend, &mut active, &native, &event)?,
+                        Api::V2 => {
+                            let recovery_target = (native == "session.execution.succeeded")
+                                .then(|| {
+                                    let session = event.pointer("/data/sessionID")?.as_str()?;
+                                    let at = event["created"].as_i64()?;
+                                    active
+                                        .get(session)
+                                        .is_none_or(|turn| turn.final_message.is_none())
+                                        .then_some((session, at))
+                                })
+                                .flatten();
+                            v2(home, &mut db, &frontend, &mut active, &native, &event)?;
+                            if let Some(recovery) = &mut recovery {
+                                if let Some((session, at)) = recovery_target
+                                    && !recovery.after_live_success(
+                                        home,
+                                        &mut db,
+                                        &frontend,
+                                        authorization.as_deref(),
+                                        session,
+                                        at,
+                                    )
+                                {
+                                    recovery_pending = true;
+                                }
+                                if recovery_pending && recovery.retry_due() {
+                                    recovery_pending = !recovery.refresh(
+                                        home,
+                                        &mut db,
+                                        &frontend,
+                                        authorization.as_deref(),
+                                    );
+                                }
+                                if !recovery_pending && let Some(at) = event["created"].as_i64() {
+                                    recovery.observe(at);
+                                }
+                            }
+                        }
                     }
                     Ok(())
                 });
@@ -445,7 +509,12 @@ pub fn watch(
             }
             Err(_) => eprintln!("OpenCode event stream unavailable"),
         }
-        eprintln!("OpenCode event stream reconnecting; events during the gap may be missing");
+        if let Some(recovery) = &mut recovery {
+            recovery.flush()?;
+            eprintln!("OpenCode event stream reconnecting; terminal recovery will retry");
+        } else {
+            eprintln!("OpenCode event stream reconnecting; events during the gap may be missing");
+        }
         thread::sleep(Duration::from_secs(2));
     }
 }

@@ -407,27 +407,30 @@ pub fn catalog() -> Vec<Capability> {
             (
                 "turn.completed",
                 "message.updated",
-                "session.step.ended + session.execution.succeeded",
+                "session.step.ended + session.execution.succeeded / GET /api/session/{sessionID}/message · idle",
                 ("轮次完成", "Turn completed"),
                 (
                     "助手消息已完成，finish = stop，且无 error",
                     "Completed assistant message, finish = stop, no error",
                 ),
                 (
-                    "同一会话本轮最后一步 finish = stop，随后收到执行成功",
-                    "Same execution ends with finish = stop, then reports success",
+                    "本轮最后一步 finish = stop，随后收到执行成功。断线补收由 idle 终态与同轮助手消息确认",
+                    "Final step ends with finish = stop, then the execution reports success. Recovery requires an idle outcome and the matching assistant message",
                 ),
             ),
             (
                 "turn.failed",
                 "message.updated",
-                "session.execution.failed",
+                "session.execution.failed / GET /api/session/{sessionID}/message · idle",
                 ("轮次失败", "Turn failed"),
                 (
                     "助手消息终态带 error",
                     "Completed assistant message has an error",
                 ),
-                ("服务报告执行失败", "Server reports execution failure"),
+                (
+                    "服务报告执行失败，或会话消息确认失败终态",
+                    "Server reports execution failure or session messages confirm a failed outcome",
+                ),
             ),
         ] {
             result.push(row(
@@ -449,17 +452,20 @@ pub fn catalog() -> Vec<Capability> {
             OpencodeStream,
             "turn.cancelled",
             if desktop {
-                "session.execution.interrupted"
+                "session.execution.interrupted / GET /api/session/{sessionID}/message · idle"
             } else {
                 "message.updated"
             },
             ("轮次取消", "Turn interrupted"),
             if desktop {
-                ("服务报告执行中断", "Server reports an interruption")
+                (
+                    "服务报告执行中断，或会话消息确认取消终态",
+                    "Server reports an interruption or session messages confirm a cancelled outcome",
+                )
             } else {
                 ("MessageAbortedError", "MessageAbortedError")
             },
-            LocalReplay,
+            if desktop { NativeLocal } else { LocalReplay },
         ));
         if desktop {
             result.push(row(

@@ -92,7 +92,11 @@ ai-notify-agent watch-opencode --api v2 --frontend desktop --endpoint http://127
 
 Choose the API version of the service and the frontend using it. For an authenticated service, pass its HTTP Basic password over standard input. Use `--username` for an OpenCode v1 service configured with a different Basic username. The watcher uses an explicitly selected connection, so label a service as a single frontend only when it is dedicated to that frontend.
 
-While the watcher is connected, AINotify records session, model and tool metadata. Trace records exclude prompts, tool arguments, tool output and responses. Capture and delivery rules are configured per frontend and event in the desktop workbench. Run the AINotify sender to deliver confirmed completions. Stop the watcher with Ctrl+C. It reconnects after a transport interruption and starts with new live events, so an interruption can leave gaps in the timeline.
+While the watcher is connected, AINotify records session, model and tool metadata. Trace records exclude prompts, tool arguments, tool output and responses. Capture and delivery rules are configured per frontend and event in the desktop workbench. Run the AINotify sender to deliver confirmed completions. Stop the watcher with Ctrl+C.
+
+Both versions reconnect to the live event stream after a transport interruption. With OpenCode v2, the watcher also scans recent session messages for confirmed terminal outcomes during the gap, starting at the original observation boundary. A success must have a matching completed assistant message. Recovered failures and cancellations remain local. Intermediate tool and model events can still have gaps. The v1 watcher resumes live observation only.
+
+Run the v2 watcher again with `--resume` and the same AINotify home, frontend and endpoint to recover eligible turns after a watcher restart. Launching without `--resume` starts a new observation window. Resume requires the same OpenCode service at that endpoint and works with a bounded scan of recent session and message pages.
 
 ## Observe an ACP session
 

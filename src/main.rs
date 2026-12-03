@@ -101,6 +101,9 @@ enum Command {
         /// Read the optional HTTP Basic password from stdin to EOF.
         #[arg(long)]
         password_stdin: bool,
+        /// Recover from the previous v2 capture checkpoint for this endpoint.
+        #[arg(long)]
+        resume: bool,
     },
     /// Forward an explicit ACP v1 stdio connection and observe metadata.
     ObserveAcp {
@@ -208,6 +211,7 @@ fn main() -> Result<()> {
             endpoint,
             username,
             password_stdin,
+            resume,
         } => {
             let mut password = String::new();
             if password_stdin {
@@ -224,6 +228,7 @@ fn main() -> Result<()> {
                 &endpoint,
                 &username,
                 password_stdin.then(|| password.trim_end_matches(['\r', '\n'])),
+                resume,
             )?;
         }
         Command::ObserveAcp { frontend, command } => {
