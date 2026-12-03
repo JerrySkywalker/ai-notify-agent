@@ -44,6 +44,8 @@ struct Event {
     turn_id: Option<String>,
     message: Option<String>,
     message_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +82,8 @@ pub struct DeliveryRecord {
     pub state: DeliveryState,
     pub acknowledged_at_ms: Option<i64>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 impl DeliveryRecord {
@@ -94,6 +98,7 @@ impl DeliveryRecord {
             state: DeliveryState::Queued,
             acknowledged_at_ms: None,
             error: None,
+            silent: event.silent,
         }
     }
 }
@@ -162,6 +167,11 @@ pub(crate) fn capture_with_identity(
     };
     let (id, occurred_at_ms) =
         identity.unwrap_or_else(|| (codex_key.unwrap_or_else(Uuid::new_v4), now()));
+    let silent = if let Some(frontend) = &frontend {
+        crate::capture_policy::Policy::load(home)?.silent_completion(frontend.id())
+    } else {
+        false
+    };
     let event = Event {
         schema_version: 1,
         id,
@@ -179,6 +189,7 @@ pub(crate) fn capture_with_identity(
         turn_id: hook.turn_id.map(|value| limit(value, 512)),
         message,
         message_truncated,
+        silent,
     };
     let id = match codex_key {
         Some(key) => enqueue_once(home, config.relay, event, key, "codex-stops")?,
@@ -202,6 +213,7 @@ pub(crate) fn queue_confirmed_turn(
     session: String,
     turn: String,
     occurred_at_ms: i64,
+    silent: bool,
 ) -> Result<bool> {
     let Some(config) = Config::load(home)? else {
         return Ok(false);
@@ -231,6 +243,7 @@ pub(crate) fn queue_confirmed_turn(
         turn_id: Some(turn),
         message: None,
         message_truncated: false,
+        silent,
     };
     enqueue_once(home, config.relay, event, id, namespace)?;
     Ok(true)
@@ -368,6 +381,7 @@ pub fn complete_job(
         turn_id: None,
         message_truncated,
         message,
+        silent: false,
     };
     enqueue_once(home, config.relay, event, id, "background-completions")
 }
@@ -391,13 +405,18 @@ pub fn test_event(home: &Home, message: String) -> Result<Uuid> {
             turn_id: None,
             message: Some(limit(message, BODY_LIMIT)),
             message_truncated: truncated,
+            silent: false,
         },
     )
 }
 
 fn pending_path(home: &Home, event: &Event) -> PathBuf {
-    home.queue_path()
-        .join(format!("{:016}-{}.json", event.occurred_at_ms, event.id))
+    // Earlier Agents scan only .json during a rollback.
+    let extension = if event.silent { "silent" } else { "json" };
+    home.queue_path().join(format!(
+        "{:016}-{}.{extension}",
+        event.occurred_at_ms, event.id
+    ))
 }
 
 fn enqueue(home: &Home, relay: String, event: Event) -> Result<Uuid> {
@@ -461,11 +480,11 @@ fn usage(paths: &[PathBuf]) -> Result<u64> {
 
 pub fn resolve_rejected(home: &Home, id: Uuid, retry: bool) -> Result<()> {
     let _lease = spool_lease(home)?;
-    let suffix = format!("-{id}.json");
+    let suffix = format!("-{id}");
     let path = files(&home.0.join("rejected"))?
         .into_iter()
         .find(|file| {
-            file.file_name()
+            file.file_stem()
                 .and_then(|v| v.to_str())
                 .is_some_and(|v| v.ends_with(&suffix))
         })
@@ -571,7 +590,11 @@ fn files(path: &Path) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext| ext == "json")
+        if entry.file_type()?.is_file()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "silent")
         {
             files.push(entry.path());
         }
@@ -611,6 +634,7 @@ impl Worker {
         let http = client(&config.relay);
         let mut sent = 0;
         let mut failure = None;
+        let mut silent_unsupported = false;
         for path in files(&self.home.queue_path())? {
             let Some(pending) = read_json::<Pending>(&path).unwrap_or(None) else {
                 self.reject(&path)?;
@@ -624,8 +648,16 @@ impl Worker {
             if sent >= 32 {
                 break;
             }
+            if silent_unsupported && pending.event.silent {
+                continue;
+            }
+            let endpoint = if pending.event.silent {
+                "v1/events/silent"
+            } else {
+                "v1/events"
+            };
             let mut response = match http
-                .post(format!("{}/v1/events", config.relay))
+                .post(format!("{}/{endpoint}", config.relay))
                 .config()
                 .http_status_as_error(false)
                 .build()
@@ -649,6 +681,20 @@ impl Worker {
                     .is_ok_and(|body| body["error"] == "event exceeds stored payload budget");
             match code {
                 200 | 201 => {
+                    if pending.event.silent
+                        && !response
+                            .body_mut()
+                            .with_config()
+                            .limit(1024)
+                            .read_json::<serde_json::Value>()
+                            .is_ok_and(|body| body["id"] == pending.event.id.to_string())
+                    {
+                        failure = Some(
+                            "relay did not acknowledge the silent event; it remains queued"
+                                .to_owned(),
+                        );
+                        continue;
+                    }
                     let confirmed = now();
                     let mut record = DeliveryRecord::queued(pending.event);
                     record.state = DeliveryState::Acknowledged;
@@ -672,6 +718,13 @@ impl Worker {
                     }
                     self.reject(&path)?;
                     failure = Some(error);
+                }
+                404 | 405 | 501 if pending.event.silent => {
+                    failure = Some(
+                        "relay does not support silent sync; silent events remain queued"
+                            .to_owned(),
+                    );
+                    silent_unsupported = true;
                 }
                 _ => {
                     failure = Some(format!("relay returned HTTP {code}; events remain queued"));

@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
     event_id TEXT PRIMARY KEY REFERENCES events(id)
 );";
 
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -142,6 +142,13 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     }
     if version < 6 {
         crate::opencode::prepare(&transaction)?;
+    }
+    if version < 7 {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS silent_turn_outbox (
+                event_id TEXT PRIMARY KEY REFERENCES events(id)
+            );",
+        )?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction.commit()?;
@@ -329,6 +336,7 @@ pub(crate) fn store_terminal(
         _ => anyhow::bail!("unknown Codex terminal status"),
     };
     let decision = policy.decision(frontend.id(), mode, kind);
+    let delivery = policy.delivery(frontend.id(), decision);
     if !decision.capture {
         return Ok(());
     }
@@ -360,14 +368,31 @@ pub(crate) fn store_terminal(
          ON CONFLICT(event_id, source) DO NOTHING",
         params![id, source],
     )? == 1;
-    if new_source && decision.notify {
-        db.execute(
-            "INSERT INTO confirmed_turn_outbox (event_id)
-             SELECT id FROM events WHERE id = ?1 AND kind = 'turn.completed'
-             ON CONFLICT(event_id) DO NOTHING",
-            [id],
-        )?;
+    if new_source && let Some(delivery) = delivery {
+        enqueue_terminal(db, &id, delivery)?;
     }
+    Ok(())
+}
+
+pub(crate) fn enqueue_terminal(
+    db: &Connection,
+    id: &str,
+    delivery: crate::capture_policy::Delivery,
+) -> Result<()> {
+    // Earlier Agents may read the same database after a local rollback.
+    let sql = match delivery {
+        crate::capture_policy::Delivery::Notify => {
+            "INSERT OR IGNORE INTO confirmed_turn_outbox(event_id)
+             SELECT id FROM events WHERE id = ?1 AND kind = 'turn.completed'
+             AND NOT EXISTS (SELECT 1 FROM silent_turn_outbox WHERE event_id = ?1)"
+        }
+        crate::capture_policy::Delivery::Silent => {
+            "INSERT OR IGNORE INTO silent_turn_outbox(event_id)
+             SELECT id FROM events WHERE id = ?1 AND kind = 'turn.completed'
+             AND NOT EXISTS (SELECT 1 FROM confirmed_turn_outbox WHERE event_id = ?1)"
+        }
+    };
+    db.execute(sql, [id])?;
     Ok(())
 }
 
@@ -413,14 +438,18 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     }
     let events = {
         let mut stmt = db.prepare(
-            "SELECT events.payload FROM confirmed_turn_outbox
-             JOIN events ON events.id = confirmed_turn_outbox.event_id
-             ORDER BY events.seq LIMIT 32",
+            "SELECT e.payload, queued.silent FROM events e JOIN (
+                SELECT event_id, 0 AS silent FROM confirmed_turn_outbox
+                UNION ALL
+                SELECT event_id, 1 AS silent FROM silent_turn_outbox
+             ) queued ON queued.event_id = e.id ORDER BY e.seq LIMIT 32",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for payload in events {
+    for (payload, silent) in events {
         let event: TraceEvent = serde_json::from_str(&payload)?;
         let turn = event
             .turn_id
@@ -437,13 +466,16 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
             event.session_id,
             turn,
             event.observed_at_ms,
+            silent,
         )? {
             break;
         }
-        db.execute(
-            "DELETE FROM confirmed_turn_outbox WHERE event_id = ?1",
-            [event.id.to_string()],
-        )?;
+        let discard = if silent {
+            "DELETE FROM silent_turn_outbox WHERE event_id = ?1"
+        } else {
+            "DELETE FROM confirmed_turn_outbox WHERE event_id = ?1"
+        };
+        db.execute(discard, [event.id.to_string()])?;
     }
     Ok(())
 }

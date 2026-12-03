@@ -517,8 +517,8 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn record(&mut self, session: &str, activity: Activity<'_>) -> Result<()> {
-        let decision =
-            Policy::load(self.home)?.decision(self.frontend.id(), Source::Acp, activity.kind);
+        let policy = Policy::load(self.home)?;
+        let decision = policy.decision(self.frontend.id(), Source::Acp, activity.kind);
         if !decision.capture {
             return Ok(());
         }
@@ -559,7 +559,12 @@ impl Sink<'_> {
             status: activity.status.map(str::to_owned),
         };
         if activity.identity.is_some() {
-            opencode::confirm(self.db, &event, decision.notify, activity.local_turn)?;
+            opencode::confirm(
+                self.db,
+                &event,
+                policy.delivery(self.frontend.id(), decision),
+                activity.local_turn,
+            )?;
         } else {
             trace::insert(self.db, &event)?;
         }
@@ -658,7 +663,13 @@ mod tests {
             .find(|row| row.id.to_string() == canonical)
             .unwrap();
         terminal.source = Some("opencode-sse-v1".to_owned());
-        opencode::confirm(&mut db, &terminal, true, None).unwrap();
+        opencode::confirm(
+            &mut db,
+            &terminal,
+            Some(crate::capture_policy::Delivery::Notify),
+            None,
+        )
+        .unwrap();
         let query: WindowRequest = serde_json::from_value(json!({
             "scope":{"client_id":"opencode-cli","session_id":"ses_abc"},"minutes":5
         }))

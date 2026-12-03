@@ -284,7 +284,8 @@ fn record(
     native: &str,
     item: Observation<'_>,
 ) -> Result<()> {
-    let decision = Policy::load(home)?.decision(frontend.id(), Source::OpencodeStream, item.kind);
+    let policy = Policy::load(home)?;
+    let decision = policy.decision(frontend.id(), Source::OpencodeStream, item.kind);
     if !decision.capture {
         return Ok(());
     }
@@ -331,7 +332,7 @@ fn record(
         },
     };
     if complete {
-        return opencode::confirm(db, &event, decision.notify, None);
+        return opencode::confirm(db, &event, policy.delivery(frontend.id(), decision), None);
     }
     trace::insert(db, &event)?;
     Ok(())

@@ -29,9 +29,10 @@
     { id: 'tool,permission', name: ['工具与审批', 'Tools and approval'] },
     { id: 'subagent,context', name: ['子代理与维护', 'Subagents and maintenance'] },
   ] as const
-  type Batch = 'enable' | 'hook' | 'passive' | 'disable' | 'local' | 'notify'
+  type Batch = 'enable' | 'hook' | 'passive' | 'disable' | 'local' | 'silent' | 'notify'
   const rowId = (key: CaptureKey) => [key.client, key.source, key.action].join('/')
-  const pairsMatch = (a: CaptureDecision, b: CaptureDecision) => a.capture === b.capture && a.notify === b.notify
+  const pairsMatch = (a: CaptureDecision, b: CaptureDecision) =>
+    a.capture === b.capture && a.notify === b.notify && Boolean(a.silent) === Boolean(b.silent)
   const defaultDecision = (row: Capability): CaptureDecision => ({ capture: row.editable, notify: row.notify })
   const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout' || source === 'opencode_stream' || source === 'agy_stream'
 
@@ -104,12 +105,13 @@
     const rules = { ...draft }
     for (const row of picked) {
       const current = decision(row, draft)
-      if (batch === 'local' || batch === 'notify') {
-        if (row.notify && current.capture) setDraft(row, { capture: true, notify: batch === 'notify' }, rules)
+      if (batch === 'local' || batch === 'silent' || batch === 'notify') {
+        if (row.notify && current.capture) setDraft(row, { capture: true, notify: batch === 'notify', silent: batch === 'silent' }, rules)
       } else {
         if (batch === 'hook' && row.key.source !== 'hook') continue
         if (batch === 'passive' && !privateMode(row.key.source)) continue
-        setDraft(row, { capture: batch !== 'disable', notify: batch !== 'disable' && current.notify }, rules)
+        setDraft(row, { capture: batch !== 'disable', notify: batch !== 'disable' && current.notify,
+          silent: batch !== 'disable' && current.silent }, rules)
       }
     }
     draft = rules
@@ -119,6 +121,7 @@
 
   function describe(value: CaptureDecision) {
     if (!value.capture) return text('关闭', 'Off')
+    if (value.silent) return text('静默同步', 'Sync silently')
     return value.notify ? text('同步并提醒', 'Sync and notify') : text('仅本机', 'Local only')
   }
 
@@ -239,6 +242,7 @@
           <option value="passive">{text('启用无侵入', 'Enable non-invasive sources')}</option>
           <option value="disable">{text('关闭采集', 'Disable capture')}</option>
           <option value="local">{text('仅本机', 'Local only')}</option>
+          <option value="silent">{text('静默同步', 'Sync silently')}</option>
           <option value="notify">{text('同步并提醒', 'Sync and notify')}</option>
         </select>
         <button class="secondary" type="button" disabled={!picked.length} onclick={applyBatch}>
@@ -290,13 +294,15 @@
                 <td>{text(row.condition_zh, row.condition_en)}<small>{text(...evidence[row.evidence])}</small></td>
                 <td>{#if row.editable}
                   <input type="checkbox" aria-label={text('采集', 'Capture') + ' ' + row.native} checked={current.capture} disabled={busy}
-                    onchange={event => editRow(row, { capture: event.currentTarget.checked, notify: event.currentTarget.checked && current.notify })} />
+                    onchange={event => editRow(row, { capture: event.currentTarget.checked, notify: event.currentTarget.checked && current.notify,
+                      silent: event.currentTarget.checked && current.silent })} />
                   {#if !pairsMatch(current, live)}<small>{text('当前', 'Active')} · {describe(live)}</small>{/if}
                 {:else}<small>{text('只读', 'Read only')}</small>{/if}</td>
                 <td>{#if row.notify && current.capture}
-                  <select aria-label={text('投递', 'Delivery') + ' ' + row.native} value={current.notify ? 'notify' : 'local'} disabled={busy}
-                    onchange={event => editRow(row, { capture: true, notify: event.currentTarget.value === 'notify' })}>
+                  <select aria-label={text('投递', 'Delivery') + ' ' + row.native} value={current.silent ? 'silent' : current.notify ? 'notify' : 'local'} disabled={busy}
+                    onchange={event => editRow(row, { capture: true, notify: event.currentTarget.value === 'notify', silent: event.currentTarget.value === 'silent' })}>
                     <option value="local">{text('仅本机', 'Local only')}</option>
+                    <option value="silent">{text('静默同步', 'Sync silently')}</option>
                     <option value="notify">{text('同步并提醒', 'Sync and notify')}</option>
                   </select>
                 {:else}<small>{row.editable ? describe(current) : '—'}</small>{/if}</td>
@@ -307,8 +313,8 @@
           </tbody>
         </table>
       </div>
-      <small>{text('规则作用于新的生命周期事件，已入队的通知按原决定处理。',
-        'Rules apply to new lifecycle events. Queued notifications keep their original decision.')}</small>
+      <small>{text('规则作用于新的生命周期事件。同一客户端的多个来源确认同一轮次时，静默同步优先。已入队的投递保留原方式。',
+        'Rules apply to new lifecycle events. Silent sync takes precedence when sources confirm the same turn for a client. Queued events keep their delivery mode.')}</small>
     {/if}
   {/if}
 </section>

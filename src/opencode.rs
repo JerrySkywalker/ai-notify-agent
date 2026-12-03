@@ -114,7 +114,7 @@ pub(crate) fn prepare(db: &Connection) -> Result<()> {
 pub(crate) fn confirm(
     db: &mut Connection,
     event: &TraceEvent,
-    notify: bool,
+    delivery: Option<crate::capture_policy::Delivery>,
     local_turn: Option<&str>,
 ) -> Result<()> {
     let transaction = db.transaction()?;
@@ -125,11 +125,10 @@ pub(crate) fn confirm(
          VALUES (?1, ?2, ?3)",
         params![id, event.source, local_turn],
     )?;
-    if changed != 0 && notify {
-        transaction.execute(
-            "INSERT OR IGNORE INTO confirmed_turn_outbox(event_id) VALUES (?1)",
-            [id],
-        )?;
+    if changed != 0
+        && let Some(delivery) = delivery
+    {
+        trace::enqueue_terminal(&transaction, &id, delivery)?;
     }
     transaction.commit()?;
     Ok(())

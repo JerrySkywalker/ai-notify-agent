@@ -488,7 +488,9 @@
       <div class="section-title"><h2 id="event-heading">{eventName(detail)}</h2><button class="subtle" aria-label={t.closeDetails} onclick={() => dialog?.close()}>×</button></div>
       <ol class="delivery-steps" aria-label={t.stage}>
         <li><span class="stage-icon done" aria-hidden="true">✓</span><div><strong>{t.captured}</strong><small>{time(detail.occurred_at_ms, true)}</small></div></li>
-        <li><span class="stage-icon done" aria-hidden="true">✓</span><div><strong>{t.queued}</strong></div></li>
+        <li><span class="stage-icon done" aria-hidden="true">✓</span><div><strong>{t.queued}</strong>
+          {#if detail.silent}<small>{chinese ? '静默同步' : 'Silent sync'}</small>{/if}
+        </div></li>
         <li><span class="stage-icon" class:done={detail.state === 'acknowledged'} class:warn={detail.state !== 'acknowledged'} aria-hidden="true">{detail.state === 'acknowledged' ? '✓' : detail.state === 'rejected' ? '!' : '…'}</span><div><strong>{deliveryLabel(detail.state)}</strong>
           {#if detail.acknowledged_at_ms}<small>{time(detail.acknowledged_at_ms, true)}</small>{:else if detail.state === 'queued'}<small>{t.confirmWait}</small>{/if}
           {#if detail.error}<small>{detail.error}</small>{/if}

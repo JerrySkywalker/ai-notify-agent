@@ -15,12 +15,21 @@ const FILE: &str = "capture-policy.v1.json";
 pub struct Decision {
     pub capture: bool,
     pub notify: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Notify,
+    Silent,
 }
 
 fn default_for(client: &str, source: Source, action: &str) -> Decision {
     Decision {
         capture: true,
         notify: capture_catalog::notification_available(client, source, action),
+        silent: false,
     }
 }
 
@@ -49,6 +58,22 @@ impl Policy {
                 rule.key.client == client && rule.key.source == source && rule.key.action == action
             })
             .map_or_else(|| default_for(client, source, action), |rule| rule.decision)
+    }
+
+    pub(crate) fn silent_completion(&self, client: &str) -> bool {
+        self.active.iter().any(|rule| {
+            rule.key.client == client && rule.key.action == "turn.completed" && rule.decision.silent
+        })
+    }
+
+    pub(crate) fn delivery(&self, client: &str, decision: Decision) -> Option<Delivery> {
+        if decision.silent || (decision.notify && self.silent_completion(client)) {
+            Some(Delivery::Silent)
+        } else if decision.notify {
+            Some(Delivery::Notify)
+        } else {
+            None
+        }
     }
 
     fn state(&self) -> State {
@@ -109,7 +134,10 @@ fn normalize(edit: Edit, revision: u32) -> Result<Vec<Rule>> {
             .find(|item| item.key == rule.key && item.editable)
             .context("capture rule is not available for this source, client and action")?;
         ensure!(
-            !rule.decision.notify || (rule.decision.capture && capability.notify),
+            !(rule.decision.notify || rule.decision.silent)
+                || (rule.decision.capture
+                    && capability.notify
+                    && !(rule.decision.notify && rule.decision.silent)),
             "Relay delivery requires an enabled action with a confirmed terminal source"
         );
         ensure!(
@@ -217,6 +245,7 @@ mod tests {
                 decision: Decision {
                     capture: false,
                     notify,
+                    silent: false,
                 },
             }],
         };

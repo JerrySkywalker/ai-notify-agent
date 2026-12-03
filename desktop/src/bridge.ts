@@ -13,6 +13,7 @@ export type Delivery = {
   occurred_at_ms: number
   state: 'queued' | 'acknowledged' | 'rejected'
   acknowledged_at_ms: number | null
+  silent?: boolean
   error: string | null
 }
 export type Snapshot = {
@@ -58,7 +59,7 @@ export type TraceRequest = {
 }
 export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'opencode_stream' | 'agy_stream' | 'plugin' | 'acp'
 export type CaptureKey = { client: string; source: CaptureSource; action: string }
-export type CaptureDecision = { capture: boolean; notify: boolean }
+export type CaptureDecision = { capture: boolean; notify: boolean; silent?: boolean }
 export type CaptureRule = { key: CaptureKey; decision: CaptureDecision }
 export type CaptureChange = { key: CaptureKey; before: CaptureDecision; after: CaptureDecision }
 export type CaptureState = { revision: number; rules: CaptureRule[]; can_rollback: boolean }
