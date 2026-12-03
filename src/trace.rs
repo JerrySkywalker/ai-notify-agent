@@ -88,23 +88,24 @@ pub(crate) fn prepare(home: &Home) -> Result<()> {
 
 fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= 1 {
-        return Ok(());
+    if version < 1 {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                session_id TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
+            CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
+                event_id TEXT PRIMARY KEY REFERENCES events(id)
+            );",
+        )?;
     }
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS events (
-            seq INTEGER PRIMARY KEY,
-            id TEXT NOT NULL UNIQUE,
-            session_id TEXT NOT NULL,
-            payload TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
-        CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
-            event_id TEXT PRIMARY KEY REFERENCES events(id)
-        );",
-    )?;
-    codex_rollout::prepare(db)?;
-    db.pragma_update(None, "user_version", 1)?;
+    if version < 2 {
+        codex_rollout::prepare(db)?;
+        db.pragma_update(None, "user_version", 2)?;
+    }
     Ok(())
 }
 
@@ -351,6 +352,47 @@ pub fn note_capture_error(home: &Home) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_the_locked_v1_store_without_discarding_events_or_the_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        let frontend = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        record_codex_terminal(
+            &home,
+            frontend.clone(),
+            &br#"{"method":"turn/completed","params":{"threadId":"existing","turn":{"id":"prior","status":"completed"}}}"#[..],
+        )
+        .unwrap();
+        {
+            let db = Connection::open(store_path(&home)).unwrap();
+            db.execute_batch(
+                "DROP TABLE codex_rollout_candidates;
+                 DROP TABLE codex_rollout_roots;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        set_codex_rollout_root(&home, &frontend, dir.path()).unwrap();
+        let db = writable(&home).unwrap();
+        let schema: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let outstanding: u32 = db
+            .query_row("SELECT COUNT(*) FROM confirmed_turn_outbox", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(schema, 2);
+        assert_eq!(outstanding, 1);
+        assert_eq!(
+            recent(&home, Some("existing"), 1).unwrap()[0]
+                .turn_id
+                .as_deref(),
+            Some("prior")
+        );
+    }
 
     #[test]
     fn exports_only_allowed_fields_and_keeps_stop_as_an_observation() {
