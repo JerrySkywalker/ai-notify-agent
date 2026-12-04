@@ -274,7 +274,7 @@
     detailTraceError = ''
     try {
       const scope = { client_id: event.frontend?.id ?? event.tool, session_id: event.session_id }
-      const end = await bridge.traceTurnAnchor(scope, event.turn_id)
+      const end = await bridge.traceTurnAnchor(scope, event.turn_id, event.id)
       if (selectedEvent?.id !== event.id || !dialog?.open) return
       if (end == null) {
         detailTraceError = chinese ? '还没有这轮执行的本机轨迹。' : 'No local trace is available for this turn.'
