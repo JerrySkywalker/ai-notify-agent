@@ -192,14 +192,17 @@ pub fn capture_codex(
     let kind =
         hook_action(expected, hook.source.as_deref()).context("unregistered Codex trace event")?;
     let policy = Policy::load(home)?;
-    let session_id = field(Some(hook.session_id), 512).context("missing Codex session identity")?;
-    // Keep local retries inside the native handler's two-second background timeout.
-    let deadline = Instant::now() + Duration::from_millis(950);
     let binding = frontend
         .as_ref()
         .map(Frontend::id)
         .unwrap_or("codex")
         .to_owned();
+    if policy.codex_hook_group_paused(&binding) {
+        return Ok(());
+    }
+    let session_id = field(Some(hook.session_id), 512).context("missing Codex session identity")?;
+    // Keep local retries inside the native handler's two-second background timeout.
+    let deadline = Instant::now() + Duration::from_millis(950);
     let mut existing_connection = None;
     let (frontend, basis) = if frontend.is_some() && binding == "codex" {
         let db = retry_hook_write(deadline, || open_writable(home, Duration::from_millis(100)))?;

@@ -49,6 +49,8 @@ pub(crate) struct Policy {
     previous: Option<Vec<Rule>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     detail_enrollments: Vec<(Key, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paused_codex_hook_groups: Vec<String>,
 }
 
 impl Policy {
@@ -63,6 +65,12 @@ impl Policy {
                 rule.key.client == client && rule.key.source == source && rule.key.action == action
             })
             .map_or_else(|| default_for(client, source, action), |rule| rule.decision)
+    }
+
+    pub(crate) fn codex_hook_group_paused(&self, client: &str) -> bool {
+        self.paused_codex_hook_groups
+            .iter()
+            .any(|item| item == client)
     }
 
     pub(crate) fn details_since(&self, key: &Key) -> Option<i64> {
@@ -229,6 +237,23 @@ fn change(home: &Home, update: impl FnOnce(&mut Policy) -> Result<bool>) -> Resu
         write_json(&home.0.join(FILE), &policy)?;
     }
     Ok(policy.state())
+}
+
+pub(crate) fn set_codex_hook_group_paused(home: &Home, client: &str, paused: bool) -> Result<()> {
+    change(home, |policy| {
+        if policy.codex_hook_group_paused(client) == paused {
+            return Ok(false);
+        }
+        if paused {
+            policy.paused_codex_hook_groups.push(client.into());
+        } else {
+            policy
+                .paused_codex_hook_groups
+                .retain(|item| item != client);
+        }
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 pub fn apply(home: &Home, edit: Edit) -> Result<State> {

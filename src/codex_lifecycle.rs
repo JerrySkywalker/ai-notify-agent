@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::{
     Home, Tool,
     capture_catalog::CODEX_HOOKS,
+    capture_policy::{self, Policy},
     config::atomic_write,
     hooks::{self, Action, Frontend, command_with_event, lock_codex_hooks, owns_trace},
     trace,
@@ -21,6 +22,8 @@ use crate::{
 pub enum Operation {
     Preview,
     Install,
+    Pause,
+    Resume,
     Remove,
     Status,
 }
@@ -50,6 +53,7 @@ pub struct Binding {
     pub title: String,
     pub installed: bool,
     pub background: bool,
+    pub paused: bool,
     pub matches_profile: bool,
 }
 
@@ -219,8 +223,9 @@ pub fn update(
             background: match operation {
                 Operation::Preview | Operation::Install => true,
                 Operation::Remove => false,
-                Operation::Status => background,
+                Operation::Status | Operation::Pause | Operation::Resume => background,
             },
+            paused: false,
             matches_profile: match operation {
                 Operation::Install => true,
                 Operation::Remove => false,
@@ -236,12 +241,90 @@ pub fn update(
         bytes.push(b'\n');
         atomic_write(path, &bytes)?;
     }
+    let paused = match operation {
+        Operation::Pause | Operation::Resume => {
+            let paused = matches!(operation, Operation::Pause);
+            capture_policy::set_codex_hook_group_paused(home, frontend.id(), paused)?;
+            paused
+        }
+        Operation::Remove => false,
+        _ => Policy::load(home)?.codex_hook_group_paused(frontend.id()),
+    };
+    for binding in &mut result {
+        binding.paused = binding.installed && paused;
+    }
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pauses_installed_hook_group_without_changing_the_hook_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("hooks.json");
+        let binary = temp.path().join("agent.exe");
+        let home = Home(temp.path().join("agent-data"));
+        let update_shared =
+            |operation| update(&path, &home, &binary, CodexFrontend::Shared, operation).unwrap();
+        let read_config = || fs::read(&path).unwrap();
+        assert!(
+            update_shared(Operation::Install)
+                .iter()
+                .all(|binding| !binding.paused)
+        );
+        let installed = read_config();
+
+        assert!(
+            update_shared(Operation::Pause)
+                .iter()
+                .all(|binding| binding.paused)
+        );
+        assert!(
+            update_shared(Operation::Status)
+                .iter()
+                .all(|binding| binding.paused)
+        );
+        assert_eq!(read_config(), installed);
+        let payload = br#"{"hook_event_name":"UserPromptSubmit","session_id":"fixture-session","turn_id":"fixture-turn"}"#;
+        let record = |frontend: CodexFrontend| {
+            trace::capture_codex(
+                &home,
+                Some(frontend.identity().unwrap()),
+                "UserPromptSubmit",
+                payload.as_slice(),
+            )
+            .unwrap()
+        };
+        record(CodexFrontend::Shared);
+        assert!(
+            trace::recent(&home, Some("fixture-session"), 10)
+                .unwrap()
+                .is_empty()
+        );
+        record(CodexFrontend::Cli);
+        assert_eq!(
+            trace::recent(&home, Some("fixture-session"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(
+            update_shared(Operation::Resume)
+                .iter()
+                .all(|binding| !binding.paused)
+        );
+        assert_eq!(read_config(), installed);
+        record(CodexFrontend::Shared);
+        assert_eq!(
+            trace::recent(&home, Some("fixture-session"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn installs_async_handlers_idempotently_and_preserves_unrelated_hooks() {

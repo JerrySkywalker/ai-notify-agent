@@ -87,14 +87,14 @@ export type CodexPassiveStatus = {
   tracked_files: number
   suggested_directory: string
 }
-export type CodexHookOperation = 'status' | 'preview' | 'install' | 'remove'
+export type CodexHookOperation = 'status' | 'preview' | 'install' | 'pause' | 'resume' | 'remove'
 export type CodexHookProfile = {
   path: string
   default_session_directory: string
   default_session_directory_exists: boolean
   opted_in_session_directory: string | null
   legacy_completion_hook: boolean
-  bindings: { event: string; title: string; installed: boolean; background: boolean; matches_profile: boolean }[]
+  bindings: { event: string; title: string; installed: boolean; background: boolean; paused: boolean; matches_profile: boolean }[]
 }
 type CaptureEdit = { revision: number; rules: CaptureRule[] }
 type WriterCheck = { device_id: string; checked_at_ms: number }
