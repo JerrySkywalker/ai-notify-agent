@@ -13,7 +13,7 @@ use crate::{
     hooks::Frontend,
     queue,
     trace::{self, TerminalObservation, TerminalSource, TraceEvent, field},
-    trace_details::{Entry, Preview},
+    trace_details::{Content, Entry, Preview},
     trace_metrics::{MetricScope, ModelMetric},
 };
 
@@ -94,7 +94,8 @@ struct Payload<'a> {
     model: Option<String>,
     name: Option<String>,
     call_id: Option<String>,
-    item: Option<Item>,
+    #[serde(borrow)]
+    item: Option<Item<'a>>,
     error: Option<serde::de::IgnoredAny>,
     info: Option<Value>,
     duration_ms: Option<u64>,
@@ -110,10 +111,12 @@ struct Payload<'a> {
 }
 
 #[derive(Deserialize)]
-struct Item {
+struct Item<'a> {
     #[serde(rename = "type")]
     kind: String,
     id: Option<String>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
 }
 
 struct Context<'a> {
@@ -329,29 +332,35 @@ fn observe(
         },
         model_metric,
     };
-    let id = store(context, at, marker_key, marker)?;
+    let Some(id) = store(context, at, marker_key, marker)? else {
+        return Ok(None);
+    };
     if !decision.details {
         return Ok(None);
     }
-    let value = match (event.as_str(), native) {
-        ("event_msg", "user_message") => payload.message,
-        ("response_item", "function_call") => payload.arguments,
-        ("response_item", "custom_tool_call") => payload.input,
-        ("response_item", "function_call_output" | "custom_tool_call_output") => payload.output,
+    let preview = match (event.as_str(), native) {
+        ("event_msg", "user_message") => payload.message.and_then(Preview::from_json),
+        ("event_msg", "item_completed") => item
+            .and_then(|item| item.content)
+            .and_then(|content| serde_json::from_str::<Value>(content.get()).ok())
+            .and_then(|content| Content::TextBlocks(&content).preview()),
+        ("response_item", "function_call") => payload.arguments.and_then(Preview::from_json),
+        ("response_item", "custom_tool_call") => payload.input.and_then(Preview::from_json),
+        ("response_item", "function_call_output" | "custom_tool_call_output") => {
+            payload.output.and_then(Preview::from_json)
+        }
         _ => None,
     };
-    Ok(id
-        .zip(value.and_then(Preview::from_json))
-        .map(|(id, preview)| Entry {
-            id,
-            key: Key {
-                client: context.frontend.id().into(),
-                source: Source::Rollout,
-                action: kind.into(),
-            },
-            observed_at: at,
-            preview,
-        }))
+    Ok(preview.map(|preview| Entry {
+        id,
+        key: Key {
+            client: context.frontend.id().into(),
+            source: Source::Rollout,
+            action: kind.into(),
+        },
+        observed_at: at,
+        preview,
+    }))
 }
 
 fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result<Option<Uuid>> {
@@ -403,6 +412,77 @@ fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Home, capture_policy};
+    use serde_json::json;
+
+    #[test]
+    fn captures_only_text_from_structured_user_message_when_opted_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().to_owned());
+        trace::prepare(&home).unwrap();
+        let db = trace::writable(&home).unwrap();
+        let mut log = json!({
+            "timestamp": "2026-06-20T11:00:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "turn",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "item",
+                    "content": [
+                        {"type": "text", "text": "first part", "text_elements": ["annotation"]},
+                        {"type": "image", "url": "private-image"},
+                        {"type": "text", "text": "second part"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        log.push('\n');
+        let collect_log = |session| {
+            let len = log.len();
+            let state = StreamState {
+                frontend: Some(CodexFrontend::Cli),
+                ..StreamState::default()
+            };
+            collect(
+                &db,
+                &Policy::load(&home).unwrap(),
+                session,
+                0,
+                &mut Batch::decode(state, 0, log.as_bytes().to_vec(), len as u64, len + 1),
+            )
+            .unwrap()
+        };
+
+        assert!(collect_log("disabled").is_empty());
+        let key = Key {
+            client: "codex-cli".into(),
+            source: Source::Rollout,
+            action: "turn.input_observed".into(),
+        };
+        capture_policy::apply(
+            &home,
+            serde_json::from_value(json!({
+                "revision": 0,
+                "rules": [{"key": key, "decision": {"capture": true, "notify": false, "details": true}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let entries = collect_log("enabled");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key);
+        assert_eq!(
+            serde_json::to_value(&entries[0].preview).unwrap(),
+            json!({"text": "first part\nsecond part", "truncated": false})
+        );
+        let rows = trace::recent(&home, Some("enabled"), 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, entries[0].id);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("first part"));
+    }
 
     #[test]
     fn discards_overlong_lines_but_holds_short_incomplete_lines() {
