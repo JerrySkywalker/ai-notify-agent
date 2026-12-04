@@ -395,7 +395,7 @@
       {:else if page === 'hooks'}
         {#if native}<CodexHooks {chinese} />{/if}
         <section class="surface hook-list">
-          <div class="section-title"><h2>{t.hookTitle}</h2><span>{t.stop}</span></div>
+          <div class="section-title"><h2>{t.hookTitle}</h2></div>
           {#each hooks as hook (hook.tool)}
             {@const recent = data?.activity.find((item) => item.tool === hook.tool)}
             <div class="hook-row">
@@ -404,6 +404,9 @@
               </div>
               <div class="hook-actions">
                 <span class="pill" class:installed={hook.installed} class:problem={Boolean(hook.error)}>{hook.installed ? t.installed : hook.error ? t.unreadable : t.absent}</span>
+                {#if hook.tool === 'grok-build' && hook.installed}
+                  <button class="secondary" disabled={busy === hook.tool} onclick={() => changeHook(hook.tool, 'install')}>{t.updateHooks}</button>
+                {/if}
                 {#if hook.installed !== null}
                   <button class={hook.installed ? 'secondary' : 'primary'} disabled={busy === hook.tool} onclick={() => changeHook(hook.tool, hook.installed ? 'remove' : 'install')}>{hook.installed ? t.remove : t.install}</button>
                 {/if}
