@@ -168,10 +168,10 @@ pub(crate) fn capture_with_identity(
     let (id, occurred_at_ms) =
         identity.unwrap_or_else(|| (codex_key.unwrap_or_else(Uuid::new_v4), now()));
     let silent = if let Some(frontend) = &frontend {
-        let client = if matches!(tool, Tool::GrokBuild) {
-            crate::grok::policy_client_id(frontend.id())
-        } else {
-            frontend.id()
+        let client = match tool {
+            Tool::GrokBuild => crate::grok::policy_client_id(frontend.id()),
+            Tool::CursorIde => crate::cursor::policy_client_id(frontend.id()),
+            _ => frontend.id(),
         };
         crate::capture_policy::Policy::load(home)?.silent_completion(client)
     } else {
@@ -201,8 +201,10 @@ pub(crate) fn capture_with_identity(
         None if matches!(tool, Tool::OpenCode) && identity.is_some() => {
             enqueue_once(home, config.relay, event, id, "opencode-completions")?
         }
-        None if matches!(tool, Tool::AgyCli | Tool::GrokBuild | Tool::CopilotCli)
-            && identity.is_some() =>
+        None if matches!(
+            tool,
+            Tool::AgyCli | Tool::GrokBuild | Tool::CopilotCli | Tool::CursorIde
+        ) && identity.is_some() =>
         {
             enqueue_once(home, config.relay, event, id, "terminal-completions")?
         }

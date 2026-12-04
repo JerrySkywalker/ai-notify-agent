@@ -234,7 +234,10 @@ pub(crate) fn notification_available(client: &str, source: Source, action: &str)
         && match source {
             Source::AppServer | Source::Rollout | Source::OpencodeStream => true,
             Source::Plugin => matches!(client, "opencode" | "opencode-cli" | "opencode-desktop"),
-            Source::Hook => client == crate::grok::CLIENT_ID,
+            Source::Hook => matches!(
+                client,
+                crate::grok::CLIENT_ID | "grok-desktop" | "cursor-cli"
+            ),
             Source::Acp => matches!(client, "opencode-cli" | "opencode-desktop"),
             _ => false,
         }
@@ -728,12 +731,57 @@ pub fn catalog() -> Vec<Capability> {
             NativeLocal,
         ));
     }
-    for (client, native) in [
-        ("grok-desktop", "stop"),
-        ("cursor-cli", "stop"),
-        ("agy-cli", "Stop"),
-        ("copilot-cli", "agentStop"),
-    ] {
+    for client in ["grok-desktop", "cursor-cli"] {
+        for (action, native, name, condition) in [
+            (
+                "model.output_observed",
+                "afterAgentResponse",
+                ("观察到回复", "Reply observed"),
+                (
+                    "回调提供会话与轮次 ID",
+                    "Callback supplies conversation and generation IDs",
+                ),
+            ),
+            (
+                "turn.completed",
+                "stop",
+                ("轮次完成", "Turn completed"),
+                ("status = completed", "status = completed"),
+            ),
+            (
+                "turn.failed",
+                "stop",
+                ("轮次失败", "Turn failed"),
+                ("status = error", "status = error"),
+            ),
+            (
+                "turn.cancelled",
+                "stop",
+                ("轮次取消", "Turn interrupted"),
+                ("status = aborted", "status = aborted"),
+            ),
+            (
+                "turn.stop_observed",
+                "stop",
+                ("观察到停止", "Stop observed"),
+                (
+                    "状态缺失或未知，等待确认",
+                    "Status is absent or unknown; awaits confirmation",
+                ),
+            ),
+        ] {
+            result.push(row(
+                client,
+                Hook,
+                action,
+                native,
+                name,
+                condition,
+                LocalReplay,
+            ));
+        }
+    }
+    for (client, native) in [("agy-cli", "Stop"), ("copilot-cli", "agentStop")] {
         result.push(row(
             client,
             Hook,

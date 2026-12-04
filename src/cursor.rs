@@ -1,15 +1,15 @@
 //! Cursor IDE Hook adapter.
 //!
 //! Uses `afterAgentResponse` to cache the latest assistant text, then confirms
-//! completion on a successful `stop` event. Intermediate Tab completions and
-//! failed/aborted stops are ignored.
+//! completion on a successful `stop` event. Failed and interrupted turns
+//! are recorded locally without creating a notification.
 
 use std::{
     env,
     fs::{self, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,15 +19,26 @@ use uuid::Uuid;
 
 use crate::{
     Config, Home, Tool,
+    capture_catalog::Source,
+    capture_policy::Policy,
     config::{atomic_write, private_dir, read_json, write_json},
     hooks::{Action, Frontend},
     queue,
+    trace::{self, TraceEvent},
 };
 
 const OWNER: &str = "--managed-ainotify-hook";
 const TURNS: &str = "cursor-turns";
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub(crate) const TRACE_SOURCE: &str = "cursor-compat-hook";
+
+pub(crate) fn policy_client_id(frontend_id: &str) -> &str {
+    match frontend_id {
+        "grok-build-desktop" | "cursor-ide" => "grok-desktop",
+        other => other,
+    }
+}
 
 #[derive(Deserialize)]
 struct AfterAgentResponse {
@@ -59,9 +70,42 @@ enum Turn {
     Finished,
 }
 
-enum Input {
-    Response(String),
-    Stop(bool),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Response,
+    Completed,
+    Failed,
+    Aborted,
+    StopObserved,
+}
+
+impl Signal {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Response => "model.output_observed",
+            Self::Completed => "turn.completed",
+            Self::Failed => "turn.failed",
+            Self::Aborted => "turn.cancelled",
+            Self::StopObserved => "turn.stop_observed",
+        }
+    }
+
+    fn native(self) -> &'static str {
+        if self == Self::Response {
+            "afterAgentResponse"
+        } else {
+            "stop"
+        }
+    }
+
+    fn status(self) -> Option<&'static str> {
+        match self {
+            Self::Completed => Some("completed"),
+            Self::Failed => Some("error"),
+            Self::Aborted => Some("aborted"),
+            _ => None,
+        }
+    }
 }
 
 pub fn settings(home: Option<&Path>) -> Result<PathBuf> {
@@ -302,20 +346,22 @@ pub fn capture(
     let Some(config) = Config::load(home)? else {
         return Ok(());
     };
-    let (conversation, generation, input) = match event {
+    let (conversation, generation, signal, text) = match event {
         "after-agent-response" => {
             let payload: AfterAgentResponse =
                 serde_json::from_slice(json).context("invalid afterAgentResponse payload")?;
-            if payload.hook_event_name != "afterAgentResponse" || !config.include_message {
+            if payload.hook_event_name != "afterAgentResponse" {
                 return Ok(());
             }
-            let Some(text) = payload.text.filter(|text| !text.trim().is_empty()) else {
-                return Ok(());
-            };
+            let text = payload
+                .text
+                .filter(|text| config.include_message && !text.trim().is_empty())
+                .map(|text| queue::limit(text, queue::BODY_LIMIT + 4));
             (
                 payload.conversation_id,
                 payload.generation_id,
-                Input::Response(queue::limit(text, queue::BODY_LIMIT + 4)),
+                Signal::Response,
+                text,
             )
         }
         "stop" => {
@@ -323,17 +369,75 @@ pub fn capture(
             if payload.hook_event_name != "stop" {
                 return Ok(());
             }
-            (
-                payload.conversation_id,
-                payload.generation_id,
-                Input::Stop(payload.status.as_deref() == Some("completed")),
-            )
+            let signal = match payload.status.as_deref() {
+                Some("completed") => Signal::Completed,
+                Some("aborted") => Signal::Aborted,
+                Some("error") => Signal::Failed,
+                _ => Signal::StopObserved,
+            };
+            (payload.conversation_id, payload.generation_id, signal, None)
         }
         _ => bail!("unknown Cursor hook event {event}"),
     };
 
     let folder = key(conversation.as_deref(), "conversation_id")?;
     let generation_file = key(generation.as_deref(), "generation_id")? + ".json";
+    let session = conversation.context("missing Cursor conversation_id")?;
+    let generation = generation.context("missing Cursor generation_id")?;
+    let frontend_basis = frontend.as_ref().map(|_| "explicit_binding".to_owned());
+    let frontend = match frontend {
+        Some(frontend) => frontend,
+        None => Frontend::new("cursor-ide".into(), "Grok Build".into())?,
+    };
+    let client = policy_client_id(frontend.id());
+    let decision = Policy::load(home)?.decision(client, Source::Hook, signal.kind());
+    let notify =
+        decision.notify || decision.silent || !matches!(client, "grok-desktop" | "cursor-cli");
+    let identity = serde_json::to_vec(&json!([
+        TRACE_SOURCE,
+        frontend.id(),
+        session,
+        generation,
+        signal.kind()
+    ]))?;
+    let trace_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, &identity);
+    let now = queue::now();
+    let record = |id, at| {
+        if !decision.capture {
+            return Ok(());
+        }
+        let entry = TraceEvent {
+            schema_version: 1,
+            id,
+            tool: Tool::CursorIde.key().to_owned(),
+            frontend: Some(frontend.clone()),
+            kind: signal.kind().to_owned(),
+            native_event: signal.native().to_owned(),
+            source: Some(TRACE_SOURCE.to_owned()),
+            frontend_basis: frontend_basis.clone(),
+            observed_at_ms: at,
+            collected_at_ms: Some(now),
+            session_id: session.clone(),
+            turn_id: Some(generation.clone()),
+            model: None,
+            tool_name: None,
+            call_id: None,
+            agent_id: None,
+            agent_type: None,
+            status: signal.status().map(str::to_owned),
+            model_metric: None,
+        };
+        trace::retry_hook_write(Instant::now() + Duration::from_millis(600), || {
+            if !trace::store_path(home).is_file() {
+                trace::prepare(home)?;
+            }
+            let db = trace::writable(home)?;
+            trace::insert(&db, &entry).map(|_| ())
+        })
+    };
+    if signal == Signal::Response && text.is_none() {
+        return record(trace_id, now);
+    }
     let root = home.0.join(TURNS);
     private_dir(&root)?;
     let lease = OpenOptions::new()
@@ -346,19 +450,34 @@ pub fn capture(
     let _ = prune(&root);
     let path = root.join(folder).join(generation_file);
     let existing = read_json::<Turn>(&path)?;
-    match input {
-        Input::Response(text) => {
+    match signal {
+        Signal::Response => {
             if matches!(existing, None | Some(Turn::Candidate { .. })) {
-                write_json(&path, &Turn::Candidate { text })?;
+                record(trace_id, now)?;
+                if let Some(text) = text {
+                    write_json(&path, &Turn::Candidate { text })?;
+                }
             }
         }
-        Input::Stop(false) => {
+        Signal::StopObserved => {
+            if matches!(existing, None | Some(Turn::Candidate { .. })) {
+                record(trace_id, now)?;
+            }
+        }
+        Signal::Failed | Signal::Aborted => {
             // A late response for an aborted turn cannot become a new candidate.
             if matches!(existing, None | Some(Turn::Candidate { .. })) {
+                record(trace_id, now)?;
                 write_json(&path, &Turn::Finished)?;
             }
         }
-        Input::Stop(true) => {
+        Signal::Completed => {
+            if !decision.capture {
+                if matches!(existing, None | Some(Turn::Candidate { .. })) {
+                    write_json(&path, &Turn::Finished)?;
+                }
+                return Ok(());
+            }
             let (id, occurred_at_ms, text) = match existing {
                 Some(Turn::Finished) => return Ok(()),
                 Some(Turn::Publishing {
@@ -385,19 +504,21 @@ pub fn capture(
                     (id, occurred_at_ms, text)
                 }
             };
+            record(id, occurred_at_ms)?;
+            if !notify {
+                return write_json(&path, &Turn::Finished);
+            }
             let payload = serde_json::to_vec(&json!({
                 "hook_event_name": "Stop",
-                "session_id": conversation,
+                "session_id": session,
                 "turn_id": generation,
                 "last_assistant_message": text.filter(|_| config.include_message),
                 "cwd": env::current_dir().ok().map(|path| path.to_string_lossy().into_owned()),
             }))?;
-            let frontend =
-                frontend.or_else(|| Frontend::new("cursor-ide".into(), "Grok Build".into()).ok());
             if queue::capture_with_identity(
                 home,
                 Tool::CursorIde,
-                frontend,
+                Some(frontend.clone()),
                 payload.as_slice(),
                 Some((id, occurred_at_ms)),
             )?
@@ -611,6 +732,70 @@ mod tests {
         )
         .unwrap();
         assert!(events(&home)[0]["message"].is_null());
+    }
+
+    #[test]
+    fn compatibility_callbacks_link_trace_to_the_scoped_receipt() {
+        for (frontend, client, silent) in [
+            ("grok-build-desktop", "grok-desktop", true),
+            ("cursor-cli", "cursor-cli", false),
+        ] {
+            let temp = tempdir().unwrap();
+            let home = configured(temp.path(), false);
+            let edit = serde_json::from_value(json!({
+                "revision": 0,
+                "rules": [{
+                    "key": {"client": client, "source": "hook", "action": "turn.completed"},
+                    "decision": {"capture": true, "notify": false, "silent": silent}
+                }]
+            }))
+            .unwrap();
+            crate::capture_policy::apply(&home, edit).unwrap();
+            let binding = Frontend::new(frontend.into(), "Compatibility pilot".into()).unwrap();
+            let emit = |name: &str, event: &str, turn: &str, status: Option<&str>| {
+                let raw = serde_json::to_vec(&json!({
+                    "hook_event_name": event, "text": "private fixture reply",
+                    "conversation_id": "session", "generation_id": turn, "status": status
+                }))
+                .unwrap();
+                capture(&home, Some(binding.clone()), name, raw.as_slice()).unwrap();
+            };
+            emit("after-agent-response", "afterAgentResponse", "ok", None);
+            emit("stop", "stop", "ok", None);
+            emit("stop", "stop", "ok", Some("completed"));
+            emit("stop", "stop", "ok", Some("completed"));
+            emit("stop", "stop", "failed", Some("error"));
+            emit("stop", "stop", "aborted", Some("aborted"));
+            emit("stop", "stop", "aborted", Some("completed"));
+            let rows = trace::recent(&home, Some("session"), 30).unwrap();
+            assert_eq!(rows.len(), 5);
+            assert!(
+                rows.iter()
+                    .all(|row| row.frontend.as_ref().unwrap().id() == frontend)
+            );
+            assert!(
+                !serde_json::to_string(&rows)
+                    .unwrap()
+                    .contains("private fixture")
+            );
+            let completed = rows
+                .iter()
+                .find(|row| row.kind == "turn.completed")
+                .unwrap();
+            assert_eq!(completed.turn_id.as_deref(), Some("ok"));
+            assert!(rows.iter().any(|row| row.kind == "turn.failed"));
+            assert!(rows.iter().any(|row| row.kind == "turn.cancelled"));
+            assert!(rows.iter().any(|row| row.kind == "turn.stop_observed"));
+            if silent {
+                let pending = events(&home);
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0]["id"], completed.id.to_string());
+                assert_eq!(pending[0]["silent"], true);
+                assert!(pending[0]["message"].is_null());
+            } else {
+                assert_eq!(queue::status(&home).unwrap().pending, 0);
+            }
+        }
     }
 
     #[test]
