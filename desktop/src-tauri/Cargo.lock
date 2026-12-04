@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-notify-agent"
-version = "0.4.1-dev.10"
+version = "0.4.1-dev.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ainotify-desktop"
-version = "0.4.1-dev.10"
+version = "0.4.1-dev.11"
 dependencies = [
  "ai-notify-agent",
  "anyhow",
