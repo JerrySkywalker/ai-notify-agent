@@ -8,11 +8,12 @@ use uuid::Uuid;
 use super::Direction;
 use crate::{
     Home, Tool,
-    capture_catalog::Source,
+    capture_catalog::{Key, Source},
     capture_policy::Policy,
     hooks::Frontend,
     opencode, queue,
     trace::{self, TraceEvent},
+    trace_details::{self, Content, Entry, Preview},
 };
 
 const SOURCE: &str = "acp-v1";
@@ -61,6 +62,13 @@ struct Turn {
     id: String,
     final_message: Option<String>,
     output_seen: bool,
+    output: Option<OutputPreview>,
+}
+
+struct OutputPreview {
+    id: Uuid,
+    observed_at: i64,
+    preview: Preview,
 }
 
 struct Activity<'a> {
@@ -74,6 +82,7 @@ struct Activity<'a> {
     subagent: Option<String>,
     identity: Option<String>,
     local_turn: Option<&'a str>,
+    detail: Option<Content<'a>>,
 }
 
 impl<'a> Activity<'a> {
@@ -89,6 +98,7 @@ impl<'a> Activity<'a> {
             subagent: None,
             identity: None,
             local_turn: None,
+            detail: None,
         }
     }
 }
@@ -236,10 +246,12 @@ impl State {
                     id: Uuid::new_v4().to_string(),
                     final_message: None,
                     output_seen: false,
+                    output: None,
                 };
                 let mut activity = Activity::new("turn.input", "session/prompt");
                 activity.turn = Some(&turn.id);
                 activity.model = state.model.as_deref();
+                activity.detail = Some(Content::TextBlocks(&params["prompt"]));
                 sink.record(&session, activity)?;
                 state.running = Some(turn);
                 Pending::Prompt(session)
@@ -300,6 +312,14 @@ impl State {
                 };
                 self.permissions
                     .retain(|_, permission| permission.turn != turn.id);
+                if let Some(output) = turn.output.filter(|output| output.preview.has_text()) {
+                    sink.save_detail(
+                        output.id,
+                        output.observed_at,
+                        "model.output_observed",
+                        output.preview,
+                    );
+                }
                 let (kind, status) = match result["stopReason"].as_str() {
                     _ if !error.is_null() => ("turn.failed", "failed"),
                     Some("end_turn") => ("turn.completed", "completed"),
@@ -360,14 +380,29 @@ impl State {
             Some("agent_message_chunk") if child.is_none() => {
                 turn.final_message =
                     field(&update["messageId"], 512).filter(|id| opencode_id(id, "msg_"));
-                if turn.output_seen {
-                    return Ok(());
+                if !turn.output_seen {
+                    turn.output_seen = true;
+                    let mut activity = Activity::new(
+                        "model.output_observed",
+                        "session/update · agent_message_chunk",
+                    );
+                    activity.turn = Some(&turn.id);
+                    activity.model = state.model.as_deref();
+                    if let Some(id) = sink.record(&session, activity)? {
+                        turn.output = Some(OutputPreview {
+                            id,
+                            observed_at: sink.at,
+                            preview: Preview::default(),
+                        });
+                    }
                 }
-                turn.output_seen = true;
-                Activity::new(
-                    "model.output_observed",
-                    "session/update · agent_message_chunk",
-                )
+                if let Some(output) = &mut turn.output
+                    && update["content"]["type"] == "text"
+                    && let Some(text) = update["content"]["text"].as_str()
+                {
+                    output.preview.append(text);
+                }
+                return Ok(());
             }
             Some(kind @ ("tool_call" | "tool_call_update")) => {
                 let Some(call) = field(&update["toolCallId"], 512) else {
@@ -396,13 +431,18 @@ impl State {
                 activity.tool = identifier(&update["name"]).or_else(|| identifier(&update["kind"]));
                 activity.subagent = child.and_then(|meta| field(&meta["id"], 512));
                 activity.call = Some(call);
+                activity.detail = Some(match status {
+                    Some("pending" | "in_progress") => Content::Json(&update["rawInput"]),
+                    _ if !update["rawOutput"].is_null() => Content::Json(&update["rawOutput"]),
+                    _ => Content::ToolBlocks(&update["content"]),
+                });
                 activity
             }
             _ => return Ok(()),
         };
         activity.turn = Some(&turn.id);
         activity.model = state.model.as_deref();
-        sink.record(&session, activity)
+        sink.record(&session, activity).map(|_| ())
     }
 
     fn permission(&mut self, mut sink: Sink<'_>, id: RpcId, params: &Value) -> Result<()> {
@@ -474,7 +514,7 @@ impl State {
         activity.turn = Some(&permission.turn);
         activity.call = permission.call;
         activity.status = Some(status);
-        sink.record(&permission.session, activity)
+        sink.record(&permission.session, activity).map(|_| ())
     }
 }
 
@@ -516,11 +556,27 @@ struct Sink<'a> {
 }
 
 impl Sink<'_> {
-    fn record(&mut self, session: &str, activity: Activity<'_>) -> Result<()> {
+    fn save_detail(&self, id: Uuid, observed_at: i64, action: &str, preview: Preview) {
+        let entry = Entry {
+            id,
+            key: Key {
+                client: self.frontend.id().into(),
+                source: Source::Acp,
+                action: action.into(),
+            },
+            observed_at,
+            preview,
+        };
+        if trace_details::write(self.home, &[entry]).is_err() {
+            eprintln!("AINotify trace: local ACP detail could not be saved");
+        }
+    }
+
+    fn record(&mut self, session: &str, activity: Activity<'_>) -> Result<Option<Uuid>> {
         let policy = Policy::load(self.home)?;
         let decision = policy.decision(self.frontend.id(), Source::Acp, activity.kind);
         if !decision.capture {
-            return Ok(());
+            return Ok(None);
         }
         let id = if let Some(message) = &activity.identity {
             opencode::completion_id(session, message)
@@ -565,10 +621,13 @@ impl Sink<'_> {
                 policy.delivery(self.frontend.id(), decision),
                 activity.local_turn,
             )?;
-        } else {
-            trace::insert(self.db, &event)?;
+        } else if trace::insert(self.db, &event)? && decision.details {
+            if let Some(preview) = activity.detail.and_then(Content::preview) {
+                self.save_detail(id, self.at, activity.kind, preview);
+            }
+            return Ok(Some(id));
         }
-        Ok(())
+        Ok(None)
     }
 }
 

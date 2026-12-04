@@ -240,6 +240,66 @@ pub(crate) fn notification_available(client: &str, source: Source, action: &str)
         }
 }
 
+pub(crate) fn details_available(client: &str, source: Source, action: &str) -> bool {
+    match source {
+        Source::Hook if matches!(client, "codex" | "codex-desktop" | "codex-cli") => {
+            matches!(
+                action,
+                "turn.input" | "tool.started" | "tool.result_observed"
+            )
+        }
+        Source::Rollout if matches!(client, "codex" | "codex-desktop" | "codex-cli") => {
+            matches!(
+                action,
+                "turn.input_observed" | "tool.call_observed" | "tool.output_observed"
+            )
+        }
+        Source::Acp
+            if matches!(
+                client,
+                "opencode-cli" | "opencode-desktop" | "agy-cli" | "copilot-cli"
+            ) =>
+        {
+            matches!(
+                action,
+                "turn.input"
+                    | "model.output_observed"
+                    | "tool.call_observed"
+                    | "tool.started"
+                    | "tool.completed"
+                    | "tool.failed"
+            )
+        }
+        Source::OpencodeStream => match client {
+            "opencode-cli" => matches!(
+                action,
+                "turn.input_observed" | "tool.started" | "tool.completed" | "tool.failed"
+            ),
+            "opencode-desktop" => matches!(
+                action,
+                "turn.input_observed"
+                    | "model.output_observed"
+                    | "tool.started"
+                    | "tool.completed"
+                    | "tool.failed"
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub(crate) fn event_details_available(client: &str, source: &str, action: &str) -> bool {
+    let source = match source {
+        "codex-hook" => Source::Hook,
+        "codex-rollout" => Source::Rollout,
+        "acp-v1" => Source::Acp,
+        "opencode-sse-v1" | "opencode-sse-v2" => Source::OpencodeStream,
+        _ => return false,
+    };
+    details_available(client, source, action)
+}
+
 fn row(
     client: &str,
     source: Source,
@@ -267,18 +327,7 @@ fn row(
         evidence,
         editable,
         notify: editable && notification_available(client, source, action),
-        details: editable
-            && matches!(client, "codex" | "codex-desktop" | "codex-cli")
-            && matches!(
-                (source, action),
-                (
-                    Source::Hook,
-                    "turn.input" | "tool.started" | "tool.result_observed"
-                ) | (
-                    Source::Rollout,
-                    "turn.input_observed" | "tool.call_observed" | "tool.output_observed"
-                )
-            ),
+        details: editable && details_available(client, source, action),
     }
 }
 
@@ -491,6 +540,18 @@ pub fn catalog() -> Vec<Capability> {
             result.push(row(
                 client,
                 OpencodeStream,
+                "model.output_observed",
+                "session.text.ended",
+                ("观察到回复输出", "Reply output observed"),
+                (
+                    "服务完成一个可见文本块",
+                    "Server completes a visible text block",
+                ),
+                NativeLocal,
+            ));
+            result.push(row(
+                client,
+                OpencodeStream,
                 "turn.started",
                 "session.execution.started",
                 ("轮次开始", "Turn started"),
@@ -529,7 +590,10 @@ pub fn catalog() -> Vec<Capability> {
                     action,
                     native,
                     name,
-                    ("只记录工具及关联 ID", "Records only tool metadata and IDs"),
+                    (
+                        "使用服务提供的工具及关联 ID",
+                        "Uses tool and correlation IDs from the server",
+                    ),
                     evidence,
                 ));
             }
@@ -846,8 +910,8 @@ pub fn catalog() -> Vec<Capability> {
                 "session/update · agent_message_chunk",
                 ("观察到回复输出", "Reply output observed"),
                 (
-                    "只记录首个输出信号",
-                    "Captures the first output signal only",
+                    "记录首个输出信号。启用正文时，轮次结束后可查看文本预览",
+                    "Records the first output signal. With content enabled, a text preview becomes available when the turn ends",
                 ),
                 NativeLocal,
             ),

@@ -27,9 +27,7 @@
   })
   const visible = $derived(result?.rows ?? [])
   const inspected = $derived(visible.find(event => event.id === selected))
-  const detailActions = new Set(['turn.input', 'turn.input_observed', 'tool.started', 'tool.result_observed', 'tool.call_observed', 'tool.output_observed'])
-  const detailId = $derived(inspectorOpen && inspected?.tool === 'codex' && detailActions.has(inspected.kind)
-    ? inspected.id : '')
+  const detailId = $derived(inspectorOpen && inspected?.supports_local_details ? inspected.id : '')
   const labels: Record<string, [string, string]> = {
     'session.started': ['会话开始', 'Session started'],
     'session.ended': ['会话结束', 'Session ended'],

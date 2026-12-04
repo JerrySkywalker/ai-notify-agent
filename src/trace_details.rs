@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use uuid::Uuid;
 
 use crate::{Home, capture_catalog::Key, capture_policy::Policy, config::private_dir, queue};
@@ -26,7 +26,7 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Preview {
     text: String,
     truncated: bool,
@@ -37,14 +37,25 @@ impl Preview {
         if text.trim().is_empty() {
             return None;
         }
-        let mut end = MAX_PREVIEW_BYTES.min(text.len());
+        let mut preview = Self::default();
+        preview.append(text);
+        Some(preview)
+    }
+
+    pub(crate) fn append(&mut self, text: &str) {
+        if self.truncated {
+            return;
+        }
+        let mut end = (MAX_PREVIEW_BYTES - self.text.len()).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        Some(Self {
-            text: text[..end].into(),
-            truncated: end < text.len(),
-        })
+        self.text.push_str(&text[..end]);
+        self.truncated = end < text.len();
+    }
+
+    pub(crate) fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
     }
 
     pub(crate) fn from_json(value: &RawValue) -> Option<Self> {
@@ -53,6 +64,44 @@ impl Preview {
             return Self::from_text(&serde_json::from_str::<String>(raw).ok()?);
         }
         (raw != "null").then(|| Self::from_text(raw)).flatten()
+    }
+}
+
+pub(crate) enum Content<'a> {
+    Json(&'a Value),
+    TextBlocks(&'a Value),
+    ToolBlocks(&'a Value),
+}
+
+impl Content<'_> {
+    pub(crate) fn preview(self) -> Option<Preview> {
+        let (value, nested) = match self {
+            Self::Json(Value::Null) => return None,
+            Self::Json(Value::String(text)) => return Preview::from_text(text),
+            Self::Json(value) => return Preview::from_text(&value.to_string()),
+            Self::TextBlocks(value) => (value, false),
+            Self::ToolBlocks(value) => (value, true),
+        };
+        let mut preview = Preview::default();
+        for block in value.as_array()? {
+            let block = if nested {
+                if block["type"] != "content" {
+                    continue;
+                }
+                &block["content"]
+            } else {
+                block
+            };
+            if block["type"] == "text"
+                && let Some(text) = block["text"].as_str()
+            {
+                if preview.has_text() {
+                    preview.append("\n");
+                }
+                preview.append(text);
+            }
+        }
+        preview.has_text().then_some(preview)
     }
 }
 

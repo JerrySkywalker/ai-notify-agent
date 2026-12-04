@@ -200,6 +200,8 @@ pub struct Entry {
     event: TraceEvent,
     started_at: Option<i64>,
     confirmation_sources: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    supports_local_details: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -334,10 +336,20 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         } else {
             Vec::new()
         };
+        let client = event
+            .frontend
+            .as_ref()
+            .map_or(event.tool.as_str(), crate::hooks::Frontend::id);
+        let supports_local_details = crate::capture_catalog::event_details_available(
+            client,
+            event.source.as_deref().unwrap_or_default(),
+            &event.kind,
+        );
         rows.push(Entry {
             event,
             started_at: None,
             confirmation_sources,
+            supports_local_details,
         });
         older = Some(cursor);
     }

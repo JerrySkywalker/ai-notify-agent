@@ -44,6 +44,7 @@ export type TraceEvent = {
   status: string | null
   started_at: number | null
   confirmation_sources: string[]
+  supports_local_details?: boolean
 }
 export type TraceScope = { client_id: string; session_id: string }
 export type TraceClient = { id: string; label: string }

@@ -9,18 +9,19 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
     Home, Tool,
-    capture_catalog::Source,
+    capture_catalog::{Key, Source},
     capture_policy::Policy,
     hooks::Frontend,
     opencode, queue,
     trace::{self, TraceEvent},
+    trace_details::{self, Content, Entry, Preview},
 };
 
 const MAX_FRAME: usize = 256 * 1024;
@@ -96,6 +97,7 @@ struct Observation<'a> {
     call: Option<&'a str>,
     distinct: bool,
     source: Option<&'static str>,
+    detail: Option<Content<'a>>,
 }
 
 impl<'a> Observation<'a> {
@@ -111,6 +113,7 @@ impl<'a> Observation<'a> {
             call: None,
             distinct: false,
             source: None,
+            detail: None,
         }
     }
 }
@@ -184,6 +187,11 @@ fn v1<'a>(native: &str, props: &'a Value) -> Option<Observation<'a>> {
             item.tool = part.get("tool").and_then(Value::as_str);
             item.call = part.get("callID").and_then(Value::as_str);
             item.time = props.get("time").and_then(Value::as_i64);
+            item.detail = Some(Content::Json(match kind {
+                "tool.started" => &part["state"]["input"],
+                "tool.completed" => &part["state"]["output"],
+                _ => &part["state"]["error"],
+            }));
             Some(item)
         }
         _ => None,
@@ -235,6 +243,7 @@ fn v2(
         "session.tool.called" => "tool.started",
         "session.tool.failed" => "tool.failed",
         "session.tool.success" => "tool.completed",
+        "session.text.ended" => "model.output_observed",
         "session.step.ended" => {
             if let Some(execution) = active.get_mut(session) {
                 execution.final_message = message
@@ -273,7 +282,72 @@ fn v2(
         item.call = data["id"].as_str();
         item.tool = data["name"].as_str();
     }
+    item.detail = match native {
+        "session.inbox.enqueued" => Some(Content::Json(&data["item"]["payload"]["text"])),
+        "session.tool.called" => Some(Content::Json(&data["input"])),
+        "session.tool.failed" => Some(Content::Json(&data["error"]["message"])),
+        "session.tool.success" => Some(Content::TextBlocks(&data["content"])),
+        "session.text.ended" => Some(Content::Json(&data["text"])),
+        _ => None,
+    };
     record(home, db, Api::V2, frontend, native, item)
+}
+
+fn stable_event_id(api: Api, session: &str, identity: &str, action: &str) -> Uuid {
+    let key = json!([api.source(), session, identity, action]).to_string();
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+}
+
+fn attach_v1_input(home: &Home, db: &Connection, frontend: &Frontend, props: &Value) -> Result<()> {
+    let part = &props["part"];
+    if part["type"] != "text" || part["synthetic"] == true || part["ignored"] == true {
+        return Ok(());
+    }
+    let Some((session, message)) = props["sessionID"].as_str().zip(part["messageID"].as_str())
+    else {
+        return Ok(());
+    };
+    if part["sessionID"] != session || session.len() > 512 || message.len() > 512 {
+        return Ok(());
+    }
+    let action = "turn.input_observed";
+    let key = Key {
+        client: frontend.id().into(),
+        source: Source::OpencodeStream,
+        action: action.into(),
+    };
+    let Some(since) = Policy::load(home)?.details_since(&key) else {
+        return Ok(());
+    };
+    let id = stable_event_id(Api::V1, session, message, action);
+    // A text part carries no role. Attach it only to an already recorded user message.
+    let at: Option<i64> = db
+        .query_row(
+            "SELECT seen_at FROM events WHERE id = ?1 AND client_id = ?2",
+            params![id.to_string(), frontend.id()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(observed_at) = at.filter(|at| *at > since)
+        && let Some(preview) = part["text"].as_str().and_then(Preview::from_text)
+    {
+        save_detail(
+            home,
+            Entry {
+                id,
+                key,
+                observed_at,
+                preview,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn save_detail(home: &Home, entry: Entry) {
+    if trace_details::write(home, &[entry]).is_err() {
+        eprintln!("AINotify trace: local OpenCode event detail could not be saved");
+    }
 }
 
 fn record(
@@ -302,8 +376,7 @@ fn record(
     } else if item.distinct {
         Uuid::new_v4()
     } else {
-        let key = json!([api.source(), session_id, item.identity, item.kind]).to_string();
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+        stable_event_id(api, &session_id, item.identity, item.kind)
     };
     let now = queue::now();
     let event = TraceEvent {
@@ -334,7 +407,24 @@ fn record(
     if complete {
         return opencode::confirm(db, &event, policy.delivery(frontend.id(), decision), None);
     }
-    trace::insert(db, &event)?;
+    if trace::insert(db, &event)?
+        && decision.details
+        && let Some(preview) = item.detail.and_then(Content::preview)
+    {
+        save_detail(
+            home,
+            Entry {
+                id: event.id,
+                key: Key {
+                    client: frontend.id().into(),
+                    source: Source::OpencodeStream,
+                    action: item.kind.into(),
+                },
+                observed_at: event.observed_at_ms,
+                preview,
+            },
+        );
+    }
     Ok(())
 }
 
@@ -459,6 +549,8 @@ pub fn watch(
                         Api::V1 => {
                             if let Some(item) = v1(&native, &event["properties"]) {
                                 record(home, &mut db, api, &frontend, &native, item)?;
+                            } else if native == "message.part.updated" {
+                                attach_v1_input(home, &db, &frontend, &event["properties"])?;
                             }
                         }
                         Api::V2 => {
