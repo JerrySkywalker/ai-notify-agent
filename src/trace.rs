@@ -21,6 +21,8 @@ use crate::{
     queue, trace_details, trace_query,
 };
 
+mod codex_tool_handoff;
+
 #[derive(Deserialize)]
 struct CodexHook<'a> {
     hook_event_name: String,
@@ -193,18 +195,20 @@ pub fn capture_codex(
     let session_id = field(Some(hook.session_id), 512).context("missing Codex session identity")?;
     // Keep local retries inside the native handler's two-second background timeout.
     let deadline = Instant::now() + Duration::from_millis(950);
-    let mut db = retry_hook_write(deadline, || open_writable(home, Duration::from_millis(100)))?;
     let binding = frontend
         .as_ref()
         .map(Frontend::id)
         .unwrap_or("codex")
         .to_owned();
+    let mut existing_connection = None;
     let (frontend, basis) = if frontend.is_some() && binding == "codex" {
+        let db = retry_hook_write(deadline, || open_writable(home, Duration::from_millis(100)))?;
         let attributed = hook
             .transcript_path
             .as_deref()
             .filter(|path| path.len() <= 4096)
             .and_then(|path| codex_rollout::shared_origin(&db, Path::new(path), &session_id));
+        existing_connection = Some(db);
         let basis = if attributed.is_some() {
             "session_origin"
         } else {
@@ -257,6 +261,17 @@ pub fn capture_codex(
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
         model_metric: None,
+    };
+    if !decision.details
+        && matches!(binding.as_str(), "codex-cli" | "codex-desktop")
+        && matches!(kind, "tool.started" | "tool.result_observed")
+        && codex_tool_handoff::publish(home, &event).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let mut db = match existing_connection {
+        Some(db) => db,
+        None => retry_hook_write(deadline, || open_writable(home, Duration::from_millis(100)))?,
     };
     let inserted = retry_hook_write(deadline, || {
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -497,11 +512,17 @@ pub fn clear_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<()> 
 
 pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     if !store_path(home).is_file() {
-        return Ok(());
+        if !codex_tool_handoff::directory(home).is_dir() {
+            return Ok(());
+        }
+        prepare(home)?;
     }
     let mut db = writable(home)?;
     if let Err(error) = crate::trace_retention::maintain(&mut db) {
         eprintln!("AINotify trace: local retention will retry: {error}");
+    }
+    if codex_tool_handoff::drain(home, &mut db).is_err() {
+        eprintln!("AINotify trace: local Codex tool handoff will retry");
     }
     if Policy::load(home)
         .and_then(|policy| {
@@ -558,6 +579,16 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     Ok(())
 }
 
+pub fn flush_codex_tool_handoff(home: &Home) -> Result<usize> {
+    if !codex_tool_handoff::directory(home).is_dir() {
+        return Ok(0);
+    }
+    if !store_path(home).is_file() {
+        prepare(home)?;
+    }
+    codex_tool_handoff::drain(home, &mut writable(home)?)
+}
+
 pub fn recent(home: &Home, session: Option<&str>, limit: u32) -> Result<Vec<TraceEvent>> {
     ensure!((1..=500).contains(&limit), "trace limit must be 1–500");
     let path = store_path(home);
@@ -566,9 +597,9 @@ pub fn recent(home: &Home, session: Option<&str>, limit: u32) -> Result<Vec<Trac
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut statement = if session.is_some() {
-        db.prepare("SELECT payload FROM events WHERE session_id = ?2 ORDER BY seq DESC LIMIT ?1")?
+        db.prepare("SELECT payload FROM events WHERE session_id = ?2 ORDER BY seen_at DESC, seq DESC LIMIT ?1")?
     } else {
-        db.prepare("SELECT payload FROM events ORDER BY seq DESC LIMIT ?1")?
+        db.prepare("SELECT payload FROM events ORDER BY seen_at DESC, seq DESC LIMIT ?1")?
     };
     let mut rows = if let Some(session) = session {
         statement.query(params![limit, session])?
@@ -701,6 +732,7 @@ mod tests {
         capture_codex(&home, Some(cli.clone()), "PreToolUse", hook.as_slice()).unwrap();
         assert!(recent(&home, None, 10).unwrap().is_empty());
         capture_codex(&home, Some(desktop), "PreToolUse", hook.as_slice()).unwrap();
+        assert_eq!(flush_codex_tool_handoff(&home).unwrap(), 1);
         let terminal = br#"{"method":"turn/completed","params":{"threadId":"session","turn":{"id":"t0","status":"completed"}}}"#;
         record_codex_terminal(&home, cli.clone(), terminal.as_slice()).unwrap();
         let mut db = writable(&home).unwrap();
@@ -742,9 +774,52 @@ mod tests {
         assert_eq!(count("confirmed_turn_outbox"), 1);
         crate::capture_policy::rollback(&home, 1).unwrap();
         capture_codex(&home, Some(cli.clone()), "PreToolUse", hook.as_slice()).unwrap();
+        assert_eq!(flush_codex_tool_handoff(&home).unwrap(), 1);
         record_codex_terminal(&home, cli, terminal.as_slice()).unwrap();
         assert_eq!(count("events"), 3);
         assert_eq!(count("confirmed_turn_outbox"), 1);
+    }
+
+    #[test]
+    fn metadata_handoff_survives_a_contended_database_and_drains_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        let cli = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        prepare(&home).unwrap();
+        let mut db = writable(&home).unwrap();
+        let held = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let input = br#"{"hook_event_name":"PreToolUse","session_id":"session","turn_id":"turn","tool_name":"Read","tool_input":{"path":"test-private-path"}}"#;
+        capture_codex(&home, Some(cli), "PreToolUse", input.as_slice()).unwrap();
+        assert!(flush_codex_tool_handoff(&home).is_err());
+        assert!(recent(&home, None, 10).unwrap().is_empty());
+        held.rollback().unwrap();
+        assert_eq!(flush_codex_tool_handoff(&home).unwrap(), 1);
+        assert_eq!(flush_codex_tool_handoff(&home).unwrap(), 0);
+        let events = recent(&home, Some("session"), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "tool.started");
+        assert!(events[0].collected_at_ms.is_some());
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("test-private-path")
+        );
+    }
+
+    #[test]
+    fn collector_drains_metadata_when_the_handoff_precedes_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        let desktop = Frontend::new("codex-desktop".into(), "Codex Desktop".into()).unwrap();
+        let input = br#"{"hook_event_name":"PostToolUse","session_id":"session","turn_id":"turn","tool_name":"Read"}"#;
+        capture_codex(&home, Some(desktop), "PostToolUse", input.as_slice()).unwrap();
+        assert!(!store_path(&home).exists());
+        queue_confirmed_turns(&home).unwrap();
+        let events = recent(&home, Some("session"), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "tool.result_observed");
     }
 
     #[test]

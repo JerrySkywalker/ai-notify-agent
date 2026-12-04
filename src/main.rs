@@ -187,6 +187,9 @@ fn main() -> Result<()> {
     };
     match args.command {
         Command::Trace { session, limit } => {
+            if trace::flush_codex_tool_handoff(&home).is_err() {
+                eprintln!("AINotify trace: local Codex tool handoff will retry");
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&trace::recent(&home, session.as_deref(), limit)?)?
