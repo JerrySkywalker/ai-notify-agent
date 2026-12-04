@@ -1024,6 +1024,69 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_stop_can_confirm_after_the_collector_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("collector"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let rollout = sessions.join(format!("rollout-fixture-{session}.jsonl"));
+        let frontend = Frontend::new("codex-desktop".into(), "Codex Desktop".into()).unwrap();
+        crate::Config::new(
+            "fixture",
+            "http://127.0.0.1:5555",
+            "fixture-writer-token-0000",
+            false,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        set_codex_rollout_root(&home, &frontend, &sessions).unwrap();
+        let hook = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": session,
+            "turn_id": "offline",
+            "transcript_path": rollout
+        }))
+        .unwrap();
+        capture_codex(&home, Some(frontend), "Stop", hook.as_slice()).unwrap();
+
+        // Persist a Stop from five minutes before the Collector next drains the spool.
+        let staged = std::fs::read_dir(codex_tool_handoff::directory(&home))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        let observed_at = queue::now() - 300_000;
+        event["observed_at_ms"] = observed_at.into();
+        std::fs::write(&staged, serde_json::to_vec(&event).unwrap()).unwrap();
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"offline\"}}\n",
+        )
+        .unwrap();
+
+        queue_confirmed_turns(&home).unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        let events = recent(&home, Some(&session), 10).unwrap();
+        let stop = events
+            .iter()
+            .find(|row| row.kind == "turn.stop_observed")
+            .unwrap();
+        assert_eq!(stop.observed_at_ms, observed_at);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row.kind == "turn.completed")
+                .count(),
+            1
+        );
+        assert_eq!(std::fs::read_dir(home.queue_path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn scopes_rollout_reconciliation_and_waits_for_a_terminal_record() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().join("collector"));

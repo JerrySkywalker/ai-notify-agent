@@ -88,12 +88,15 @@ pub(crate) fn schedule(
     if path.len() > 4096 || !candidate_name(Path::new(&path), &event.session_id) {
         return Ok(());
     }
+    // The Collector may first admit a durable Hook event after an offline period.
+    // Start its confirmation window now while preserving the event's original timestamp.
+    let expires_at_ms = queue::now() + CANDIDATE_TTL_MS;
     db.execute(
         "INSERT INTO codex_rollout_candidates (frontend_id, session_id, turn_id, source, path, expires_at_ms)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
          WHERE EXISTS (SELECT 1 FROM codex_rollout_roots WHERE frontend_id = ?1)
          ON CONFLICT(frontend_id, session_id, turn_id) DO NOTHING",
-        params![binding, event.session_id, turn, serde_json::to_string(frontend)?, path, event.observed_at_ms + CANDIDATE_TTL_MS],
+        params![binding, event.session_id, turn, serde_json::to_string(frontend)?, path, expires_at_ms],
     )?;
     Ok(())
 }
