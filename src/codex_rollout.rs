@@ -314,6 +314,7 @@ struct Candidate {
     source: String,
     path: PathBuf,
     root: PathBuf,
+    expires_at_ms: i64,
 }
 
 pub(crate) fn allows(policy: &Policy, frontend: &str) -> bool {
@@ -324,13 +325,9 @@ pub(crate) fn allows(policy: &Policy, frontend: &str) -> bool {
 
 pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
     let now = queue::now();
-    db.execute(
-        "DELETE FROM codex_rollout_candidates WHERE expires_at_ms <= ?1",
-        [now],
-    )?;
     let candidates = {
         let mut statement = db.prepare(
-            "SELECT candidate.frontend_id, session_id, turn_id, source, path, root
+            "SELECT candidate.frontend_id, session_id, turn_id, source, path, root, expires_at_ms
              FROM codex_rollout_candidates candidate
              JOIN codex_rollout_roots USING (frontend_id)
              ORDER BY checked_at_ms, expires_at_ms LIMIT 16",
@@ -343,6 +340,7 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
                 source: row.get(3)?,
                 path: PathBuf::from(row.get::<_, String>(4)?),
                 root: PathBuf::from(row.get::<_, String>(5)?),
+                expires_at_ms: row.get(6)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -358,31 +356,39 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
         {
             frontend = attributed.identity()?;
         }
-        if !allows(policy, frontend.id()) {
-            db.execute(
-                "DELETE FROM codex_rollout_candidates WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
-                identity,
-            )?;
-            continue;
-        }
-        let Some((native, status)) = read_terminal(
-            &candidate.root,
-            &candidate.path,
-            &candidate.session,
-            &candidate.turn,
-        )
-        .ok()
-        .flatten() else {
-            db.execute(
-                "UPDATE codex_rollout_candidates SET checked_at_ms = ?4
-                 WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
-                params![
-                    candidate.frontend_id,
-                    candidate.session,
-                    candidate.turn,
-                    now
-                ],
-            )?;
+        let allowed = allows(policy, frontend.id());
+        // An exact terminal line may have appeared while the Collector was stopped.
+        // Check the authorized rollout once before retiring an expired candidate.
+        let terminal = if allowed {
+            read_terminal(
+                &candidate.root,
+                &candidate.path,
+                &candidate.session,
+                &candidate.turn,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let Some((native, status)) = terminal else {
+            if allowed && candidate.expires_at_ms > now {
+                db.execute(
+                    "UPDATE codex_rollout_candidates SET checked_at_ms = ?4
+                     WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
+                    params![
+                        candidate.frontend_id,
+                        candidate.session,
+                        candidate.turn,
+                        now
+                    ],
+                )?;
+            } else {
+                db.execute(
+                    "DELETE FROM codex_rollout_candidates WHERE frontend_id = ?1 AND session_id = ?2 AND turn_id = ?3",
+                    identity,
+                )?;
+            }
             continue;
         };
         let transaction = db.transaction()?;

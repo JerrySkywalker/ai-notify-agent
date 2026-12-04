@@ -1087,6 +1087,79 @@ mod tests {
     }
 
     #[test]
+    fn collector_rechecks_expired_candidates_and_discards_unconfirmed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("collector"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let rollout = sessions.join(format!("rollout-fixture-{session}.jsonl"));
+        let frontend = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        crate::Config::new(
+            "fixture",
+            "http://127.0.0.1:5555",
+            "fixture-writer-token-0000",
+            false,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        set_codex_rollout_root(&home, &frontend, &sessions).unwrap();
+        std::fs::write(&rollout, "").unwrap();
+        for turn in ["confirmed-before-restart", "missing-after-restart"] {
+            let hook = serde_json::to_vec(&serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": session,
+                "turn_id": turn,
+                "transcript_path": rollout
+            }))
+            .unwrap();
+            capture_codex(&home, Some(frontend.clone()), "Stop", hook.as_slice()).unwrap();
+        }
+        queue_confirmed_turns(&home).unwrap();
+        assert!(!home.queue_path().is_dir());
+
+        let db = writable(&home).unwrap();
+        let expired = db
+            .execute(
+                "UPDATE codex_rollout_candidates SET expires_at_ms = ?1 WHERE checked_at_ms > 0",
+                [queue::now() - 1],
+            )
+            .unwrap();
+        assert_eq!(expired, 2, "both candidates were inspected before downtime");
+        drop(db);
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"confirmed-before-restart\"}}\n",
+        )
+        .unwrap();
+
+        queue_confirmed_turns(&home).unwrap();
+        let events = recent(&home, Some(&session), 10).unwrap();
+        let confirmed: Vec<_> = events
+            .iter()
+            .filter(|row| row.kind == "turn.completed")
+            .map(|row| row.turn_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(confirmed, ["confirmed-before-restart"]);
+        let remaining: i64 = writable(&home)
+            .unwrap()
+            .query_row("SELECT count(*) FROM codex_rollout_candidates", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"missing-after-restart\"}}\n",
+        )
+        .unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        assert_eq!(std::fs::read_dir(home.queue_path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn scopes_rollout_reconciliation_and_waits_for_a_terminal_record() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().join("collector"));
