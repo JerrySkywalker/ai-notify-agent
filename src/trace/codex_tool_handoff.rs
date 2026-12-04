@@ -144,22 +144,18 @@ pub(super) fn publish(
     for offset in 0..8 {
         let slot = (first + offset) % SLOTS;
         let record = directory.join(format!("{slot:04}.json"));
-        if record.try_exists()? {
-            continue;
-        }
-        let Some(_lease) = lease(&directory.join(format!("{slot:04}.lock")))? else {
+        let Some(_lease) = lease(&record.with_extension("lock"))? else {
             continue;
         };
-        if !record.try_exists()? {
-            // The lease makes the staging name safe to reuse after an interrupted writer.
-            let staging = directory.join(format!("{slot:04}.pending"));
-            let mut file = File::create(&staging)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(staging, record)?;
-            return Ok(true);
-        }
+        let mut file = match File::create_new(&record) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        // Readers take the same lease before opening this record. Release it after the sync.
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        return Ok(true);
     }
     Ok(false)
 }
@@ -186,15 +182,26 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
         {
             continue;
         }
+        let Some(_slot_lease) = lease(&path.with_extension("lock"))? else {
+            continue;
+        };
         let mut input = Vec::new();
         File::open(&path)?
             .take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut input)?;
-        let Ok(mut handoff) = serde_json::from_slice::<Handoff<TraceEvent, String>>(&input) else {
+        if input.len() > MAX_BYTES {
             continue;
+        }
+        let mut handoff = match serde_json::from_slice::<Handoff<TraceEvent, String>>(&input) {
+            Ok(handoff) => handoff,
+            Err(error) if error.is_eof() => {
+                // An interrupted publisher can leave an incomplete record in an otherwise free slot.
+                fs::remove_file(&path)?;
+                continue;
+            }
+            Err(_) => continue,
         };
-        if input.len() > MAX_BYTES
-            || handoff.event.source.as_deref() != Some("codex-hook")
+        if handoff.event.source.as_deref() != Some("codex-hook")
             || !handoff
                 .event
                 .frontend
@@ -240,4 +247,49 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
         }
     }
     Ok(entries.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_skips_live_slots_and_reclaims_incomplete_records() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = Home(fixture.path().to_owned());
+        let frontend = Frontend::new("codex-cli".into(), "Codex CLI".into()).unwrap();
+        let hook = br#"{"hook_event_name":"PreToolUse","session_id":"fixture","tool_name":"Read"}"#;
+        crate::trace::capture_codex(&home, Some(frontend), "PreToolUse", hook.as_slice()).unwrap();
+        let dir = directory(&home);
+        let ready = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap();
+        let partial = dir.join(if ready.ends_with("0000.json") {
+            "0001.json"
+        } else {
+            "0000.json"
+        });
+        let ready_publisher = lease(&ready.with_extension("lock")).unwrap().unwrap();
+        let interrupted_publisher = lease(&partial.with_extension("lock")).unwrap().unwrap();
+        fs::write(&partial, br#"{"schema_version":"#).unwrap();
+
+        assert_eq!(crate::trace::flush_codex_tool_handoff(&home).unwrap(), 0);
+        assert!(ready.is_file() && partial.is_file());
+        drop(ready_publisher);
+        drop(interrupted_publisher);
+        assert_eq!(crate::trace::flush_codex_tool_handoff(&home).unwrap(), 1);
+        assert!(!ready.exists() && !partial.exists());
+        assert_eq!(crate::trace::flush_codex_tool_handoff(&home).unwrap(), 0);
+        assert_eq!(
+            crate::trace::recent(&home, Some("fixture"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
