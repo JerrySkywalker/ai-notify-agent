@@ -246,7 +246,10 @@ pub fn capture_codex(
     })
 }
 
-fn retry_hook_write<T>(deadline: Instant, mut write: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn retry_hook_write<T>(
+    deadline: Instant,
+    mut write: impl FnMut() -> Result<T>,
+) -> Result<T> {
     loop {
         let result = write();
         let contention = matches!(

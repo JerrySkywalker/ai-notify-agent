@@ -211,60 +211,73 @@ pub fn update(tool: Tool, path: &Path, home: &Home, binary: &Path, action: Actio
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("tool hooks must be a JSON object")?;
-    if !matches!(action, Action::Install(_)) && hooks.get("Stop").is_none() {
-        return Ok(false);
-    }
-    let stops = hooks
-        .entry("Stop")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .context("Stop hooks must be a JSON array")?;
-    let mut replacement = if let Action::Install(frontend) = &action {
+    let handler = if let Action::Install(frontend) = &action {
         let command = command(tool, home, binary, frontend.as_ref())?;
         let mut handler = json!({"type": "command", "command": command});
         if matches!(tool, Tool::Codex) {
             handler["statusMessage"] = json!("AI Notify — Turn complete");
         }
+        if matches!(tool, Tool::GrokBuild) {
+            handler["timeout"] = json!(3);
+        }
         Some(handler)
     } else {
         None
     };
+    let events = if matches!(tool, Tool::GrokBuild) {
+        crate::grok::HOOKS.iter().map(|hook| hook.native).collect()
+    } else {
+        vec!["Stop"]
+    };
     let mut found = false;
-    for entry in stops.iter_mut() {
-        if let Some(commands) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-            let before = commands.len();
-            commands.retain_mut(|command| {
-                let is_managed = command
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(owned);
-                if !is_managed {
-                    return true;
+    for event in events {
+        if handler.is_none() && !hooks.contains_key(event) {
+            continue;
+        }
+        let entries = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("{event} hooks must be a JSON array"))?;
+        let mut replacement = handler.clone();
+        let mut found_event = false;
+        for entry in entries.iter_mut() {
+            if let Some(commands) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = commands.len();
+                commands.retain_mut(|command| {
+                    let is_managed = command
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(owned);
+                    if !is_managed {
+                        return true;
+                    }
+                    found_event = true;
+                    if let Some(handler) = replacement.take() {
+                        *command = handler;
+                        return true;
+                    }
+                    false
+                });
+                if before > 0 && commands.is_empty() {
+                    *entry = Value::Null;
                 }
-                found = true;
-                if let Some(handler) = replacement.take() {
-                    *command = handler;
-                    return true;
-                }
-                false
-            });
-            if before > 0 && commands.is_empty() {
-                *entry = Value::Null;
             }
         }
+        entries.retain(|entry| !entry.is_null());
+        if let Some(handler) = replacement {
+            entries.push(json!({"hooks": [handler]}));
+        }
+        if found_event && matches!(action, Action::Remove) && entries.is_empty() {
+            hooks.remove(event);
+        }
+        found |= found_event;
     }
-    stops.retain(|entry| !entry.is_null());
     if matches!(action, Action::Status) {
         return Ok(found);
     }
     if matches!(action, Action::Remove) && !found {
         return Ok(false);
-    }
-    if let Some(handler) = replacement {
-        stops.push(json!({"hooks": [handler]}));
-    }
-    if found && matches!(action, Action::Remove) && stops.is_empty() {
-        hooks.remove("Stop");
     }
     if updated != root {
         let mut bytes = serde_json::to_vec_pretty(&updated)?;
@@ -393,6 +406,47 @@ fn owns(command: &str, marker: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_upgrades_the_stop_hook_into_a_managed_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().to_owned());
+        let path = temp.path().join("ainotify.json");
+        let binary = temp.path().join("ai-notify-agent");
+        let previous_command = command(Tool::GrokBuild, &home, &binary, None).unwrap();
+        let unrelated = json!({"type":"command", "command":"user-owned"});
+        fs::write(
+            &path,
+            json!({"hooks":{"Stop":[{"hooks":[{"type":"command", "command":previous_command}, unrelated]}]}}).to_string(),
+        )
+        .unwrap();
+        assert!(update(Tool::GrokBuild, &path, &home, &binary, Action::Status).unwrap());
+        for _ in 0..2 {
+            update(
+                Tool::GrokBuild,
+                &path,
+                &home,
+                &binary,
+                Action::Install(None),
+            )
+            .unwrap();
+        }
+        let installed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            installed["hooks"].as_object().unwrap().len(),
+            crate::grok::HOOKS.len()
+        );
+        for event in crate::grok::HOOKS {
+            let group = &installed["hooks"][event.native];
+            assert_eq!(group.as_array().unwrap().len(), 1);
+            assert_eq!(group[0]["hooks"][0]["timeout"], 3);
+            assert!(group[0]["hooks"][0].get("failClosed").is_none());
+        }
+        assert_eq!(installed["hooks"]["Stop"][0]["hooks"][1], unrelated);
+        update(Tool::GrokBuild, &path, &home, &binary, Action::Remove).unwrap();
+        let removed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(removed, json!({"hooks":{"Stop":[{"hooks":[unrelated]}]}}));
+    }
 
     #[test]
     fn installation_and_removal_preserve_other_hooks() {

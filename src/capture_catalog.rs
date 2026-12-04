@@ -232,6 +232,7 @@ pub(crate) fn notification_available(client: &str, source: Source, action: &str)
         && match source {
             Source::AppServer | Source::Rollout | Source::OpencodeStream => true,
             Source::Plugin => matches!(client, "opencode" | "opencode-cli" | "opencode-desktop"),
+            Source::Hook => client == crate::grok::CLIENT_ID,
             Source::Acp => matches!(client, "opencode-cli" | "opencode-desktop"),
             _ => false,
         }
@@ -577,10 +578,35 @@ pub fn catalog() -> Vec<Capability> {
             NativeLocal,
         ));
     }
+    for hook in crate::grok::HOOKS {
+        let condition = match hook.action {
+            "turn.completed" => (
+                "主轮次 reason = end_turn 且带 promptId；关闭回调不投递",
+                "Main turn has reason = end_turn and a prompt ID; shutdown triggers no delivery",
+            ),
+            "turn.failed" => (
+                "原生 StopFailure；仅留失败轨迹",
+                "Native StopFailure; records the failed turn locally",
+            ),
+            "tool.started" | "tool.completed" => (
+                "使用原生 toolUseId；不保留参数和输出",
+                "Uses the native tool-use ID; omits input and output",
+            ),
+            _ => ("Grok 终端原生回调", "Grok Terminal native callback"),
+        };
+        result.push(row(
+            crate::grok::CLIENT_ID,
+            Hook,
+            hook.action,
+            hook.native,
+            (hook.zh, hook.en),
+            condition,
+            NativeLocal,
+        ));
+    }
     for (client, native) in [
         ("grok-desktop", "stop"),
         ("cursor-cli", "stop"),
-        ("grok-terminal", "Stop"),
         ("agy-cli", "Stop"),
         ("copilot-cli", "agentStop"),
     ] {

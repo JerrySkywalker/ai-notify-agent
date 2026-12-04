@@ -27,6 +27,7 @@
   const inspected = $derived(visible.find(event => event.id === selected))
   const labels: Record<string, [string, string]> = {
     'session.started': ['会话开始', 'Session started'],
+    'session.ended': ['会话结束', 'Session ended'],
     'session.discovered': ['发现会话', 'Session discovered'],
     'session.resumed': ['会话恢复', 'Session resumed'],
     'session.error_observed': ['观察到会话错误', 'Session error observed'],

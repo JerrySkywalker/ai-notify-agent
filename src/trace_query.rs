@@ -360,7 +360,9 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
 type SpanKey = (String, String, String);
 
 fn span_key(db: &Connection, event: &TraceEvent) -> Result<Option<SpanKey>> {
-    let Some(turn) = event.turn_id.as_deref() else {
+    let grok_call = event.source.as_deref() == Some(crate::grok::TRACE_SOURCE)
+        && event.kind == "tool.completed";
+    let Some(turn) = event.turn_id.as_deref().or_else(|| grok_call.then_some("")) else {
         return Ok(None);
     };
     let acp_turn: Option<String> = if event.tool == "opencode" && event.kind == "turn.completed" {
@@ -410,7 +412,10 @@ fn resolve_span_starts(db: &Connection, scope: &Scope, entries: &mut [Entry]) ->
     }
     let latest = entries.iter().map(|entry| entry.event.observed_at_ms).max();
     let mut statement = db.prepare(
-        "SELECT kind, json_extract(payload, '$.turn_id') AS turn,
+        "SELECT kind, CASE WHEN kind = 'tool.started'
+                       AND json_extract(payload, '$.source') = 'grok-native-hook'
+                     THEN coalesce(json_extract(payload, '$.turn_id'), '')
+                     ELSE json_extract(payload, '$.turn_id') END AS turn,
                 CASE kind
                     WHEN 'tool.started' THEN json_extract(payload, '$.call_id')
                     WHEN 'subagent.started' THEN json_extract(payload, '$.agent_id')
