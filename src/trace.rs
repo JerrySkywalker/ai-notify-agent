@@ -508,7 +508,9 @@ pub(crate) fn enqueue_terminal(
 
 pub fn set_codex_rollout_root(home: &Home, frontend: &Frontend, root: &Path) -> Result<()> {
     prepare(home)?;
-    codex_rollout::set_root(&writable(home)?, frontend.id(), root)
+    change_codex_rollout_root(home, frontend, |db| {
+        codex_rollout::set_root(db, frontend.id(), root)
+    })
 }
 
 pub fn read_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<Option<PathBuf>> {
@@ -525,7 +527,29 @@ pub fn read_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<Optio
 }
 pub fn clear_codex_rollout_root(home: &Home, frontend: &Frontend) -> Result<()> {
     if store_path(home).is_file() {
-        codex_rollout::clear_root(&mut writable(home)?, frontend.id())?;
+        change_codex_rollout_root(home, frontend, |db| {
+            codex_rollout::clear_root(db, frontend.id())
+        })?;
+    }
+    Ok(())
+}
+
+fn change_codex_rollout_root(
+    home: &Home,
+    frontend: &Frontend,
+    change: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<()> {
+    let mut db = writable(home)?;
+    if !codex_tool_handoff::supported_frontend(frontend) {
+        return change(&mut db);
+    }
+    let guard = codex_tool_handoff::lock_root_configuration(home, frontend.id()).ok();
+    if guard.is_some() && codex_tool_handoff::invalidate_root(home, frontend.id()).is_err() {
+        eprintln!("AINotify trace: could not invalidate the local rollout root cache");
+    }
+    change(&mut db)?;
+    if guard.is_some() && codex_tool_handoff::remember_root(home, frontend.id(), &db).is_err() {
+        eprintln!("AINotify trace: using the rollout root from the local database");
     }
     Ok(())
 }
@@ -538,6 +562,9 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
         prepare(home)?;
     }
     let mut db = writable(home)?;
+    if codex_tool_handoff::remember_missing_roots(home, &db).is_err() {
+        eprintln!("AINotify trace: rollout root cache will retry");
+    }
     if let Err(error) = crate::trace_retention::maintain(&mut db) {
         eprintln!("AINotify trace: local retention will retry: {error}");
     }
@@ -1027,7 +1054,7 @@ mod tests {
         let held = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        capture_codex(&home, Some(frontend), "Stop", hook.as_slice()).unwrap();
+        capture_codex(&home, Some(frontend.clone()), "Stop", hook.as_slice()).unwrap();
         let candidate_count: usize = held
             .query_row("SELECT COUNT(*) FROM codex_rollout_candidates", [], |row| {
                 row.get(0)
@@ -1054,5 +1081,35 @@ mod tests {
         let serialized = serde_json::to_string(&rows).unwrap();
         assert!(!serialized.contains("omit-text"));
         assert!(!serialized.contains("rollout-fixture-"));
+
+        let revoked = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": session,
+            "turn_id": "revoked",
+            "transcript_path": path
+        }))
+        .unwrap();
+        capture_codex(&home, Some(frontend.clone()), "Stop", revoked.as_slice()).unwrap();
+        clear_codex_rollout_root(&home, &frontend).unwrap();
+        assert!(
+            codex_tool_handoff::rollout_root(&home, &frontend)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            &path,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"revoked\"}}\n",
+        )
+        .unwrap();
+        queue_confirmed_turns(&home).unwrap();
+        assert_eq!(std::fs::read_dir(home.queue_path()).unwrap().count(), 1);
+        assert!(
+            !recent(&home, Some(&session), 10)
+                .unwrap()
+                .iter()
+                .any(
+                    |row| row.kind == "turn.completed" && row.turn_id.as_deref() == Some("revoked")
+                )
+        );
     }
 }

@@ -16,6 +16,7 @@ use super::{TraceEvent, insert, store_path};
 const SLOTS: usize = 2048;
 const MAX_BYTES: usize = 16 * 1024;
 const BATCH_SIZE: usize = 256;
+const FRONTENDS: [&str; 2] = ["codex-cli", "codex-desktop"];
 
 #[derive(Deserialize, Serialize)]
 struct Handoff<Event, Rollout> {
@@ -28,7 +29,7 @@ struct Handoff<Event, Rollout> {
 }
 
 pub(super) fn supported_frontend(frontend: &Frontend) -> bool {
-    matches!(frontend.id(), "codex-cli" | "codex-desktop")
+    FRONTENDS.contains(&frontend.id())
 }
 
 pub(super) fn supported_kind(kind: &str) -> bool {
@@ -39,6 +40,18 @@ pub(super) fn supported_kind(kind: &str) -> bool {
 }
 
 pub(super) fn rollout_root(home: &Home, frontend: &Frontend) -> Result<Option<PathBuf>> {
+    if let Ok(read) = File::open(root_file(home, frontend.id())) {
+        let mut bytes = Vec::new();
+        if read
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() <= MAX_BYTES
+            && let Ok(root) = serde_json::from_slice(&bytes)
+        {
+            return Ok(root);
+        }
+    }
     let db = Connection::open_with_flags(
         store_path(home),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -47,17 +60,63 @@ pub(super) fn rollout_root(home: &Home, frontend: &Frontend) -> Result<Option<Pa
     codex_rollout::root(&db, frontend.id())
 }
 
+fn root_file(home: &Home, id: &str) -> PathBuf {
+    home.0
+        .join("trace-v1")
+        .join(format!("{id}-rollout-root.json"))
+}
+
+fn root_lock_path(home: &Home, id: &str) -> PathBuf {
+    root_file(home, id).with_extension("lock")
+}
+
+pub(super) fn lock_root_configuration(home: &Home, id: &str) -> Result<File> {
+    let lock = lock_file(&root_lock_path(home, id))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(super) fn invalidate_root(home: &Home, id: &str) -> Result<()> {
+    match fs::remove_file(root_file(home, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn remember_root(home: &Home, id: &str, db: &Connection) -> Result<()> {
+    let root = codex_rollout::root(db, id)?;
+    config::atomic_write(&root_file(home, id), &serde_json::to_vec(&root)?)
+}
+
+pub(super) fn remember_missing_roots(home: &Home, db: &Connection) -> Result<()> {
+    for id in FRONTENDS {
+        let cache = root_file(home, id);
+        if !cache.try_exists()?
+            && let Some(_guard) = lease(&root_lock_path(home, id))?
+            && !cache.try_exists()?
+        {
+            remember_root(home, id, db)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn directory(home: &Home) -> PathBuf {
     home.0.join("trace-v1").join("codex-tool-handoff")
 }
 
-fn lease(path: &Path) -> Result<Option<File>> {
-    let file = OpenOptions::new()
+fn lock_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)?)
+}
+
+fn lease(path: &Path) -> Result<Option<File>> {
+    let file = lock_file(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -166,6 +225,8 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
                 "turn.stop_observed" | "turn.interrupt_observed"
             )
             && let Some(frontend) = &event.frontend
+            && let Some(root) = codex_rollout::root(&transaction, frontend.id())?
+            && codex_rollout::handoff_path_in_scope(&root, Path::new(path), &event.session_id)
         {
             codex_rollout::schedule(&transaction, frontend.id(), event, Some(path.clone()))?;
         }
