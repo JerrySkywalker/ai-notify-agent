@@ -2,18 +2,50 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::Result;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
-use crate::{Home, config, queue};
+use crate::{Home, codex_rollout, config, hooks::Frontend, queue};
 
-use super::{TraceEvent, insert};
+use super::{TraceEvent, insert, store_path};
 
 const SLOTS: usize = 2048;
 const MAX_BYTES: usize = 16 * 1024;
 const BATCH_SIZE: usize = 256;
+
+#[derive(Deserialize, Serialize)]
+struct Handoff<Event, Rollout> {
+    #[serde(flatten)]
+    event: Event,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip_trace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollout: Option<Rollout>,
+}
+
+pub(super) fn supported_frontend(frontend: &Frontend) -> bool {
+    matches!(frontend.id(), "codex-cli" | "codex-desktop")
+}
+
+pub(super) fn supported_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "tool.started" | "tool.result_observed" | "turn.stop_observed" | "turn.interrupt_observed"
+    )
+}
+
+pub(super) fn rollout_root(home: &Home, frontend: &Frontend) -> Result<Option<PathBuf>> {
+    let db = Connection::open_with_flags(
+        store_path(home),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(8))?;
+    codex_rollout::root(&db, frontend.id())
+}
 
 pub(super) fn directory(home: &Home) -> PathBuf {
     home.0.join("trace-v1").join("codex-tool-handoff")
@@ -33,8 +65,17 @@ fn lease(path: &Path) -> Result<Option<File>> {
     }
 }
 
-pub(super) fn publish(home: &Home, event: &TraceEvent) -> Result<bool> {
-    let bytes = serde_json::to_vec(event)?;
+pub(super) fn publish(
+    home: &Home,
+    event: &TraceEvent,
+    capture: bool,
+    rollout: Option<&str>,
+) -> Result<bool> {
+    let bytes = serde_json::to_vec(&Handoff {
+        event,
+        skip_trace: !capture,
+        rollout,
+    })?;
     if bytes.len() > MAX_BYTES {
         return Ok(false);
     }
@@ -90,17 +131,22 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
         File::open(&path)?
             .take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut input)?;
-        let Ok(mut event) = serde_json::from_slice::<TraceEvent>(&input) else {
+        let Ok(mut handoff) = serde_json::from_slice::<Handoff<TraceEvent, String>>(&input) else {
             continue;
         };
         if input.len() > MAX_BYTES
-            || event.source.as_deref() != Some("codex-hook")
-            || !matches!(event.kind.as_str(), "tool.started" | "tool.result_observed")
+            || handoff.event.source.as_deref() != Some("codex-hook")
+            || !handoff
+                .event
+                .frontend
+                .as_ref()
+                .is_some_and(supported_frontend)
+            || !supported_kind(&handoff.event.kind)
         {
             continue;
         }
-        event.collected_at_ms = Some(queue::now());
-        entries.push((path, event));
+        handoff.event.collected_at_ms = Some(queue::now());
+        entries.push((path, handoff));
         if entries.len() == BATCH_SIZE {
             break;
         }
@@ -109,8 +155,20 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
         return Ok(0);
     }
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (_, event) in &entries {
-        insert(&transaction, event)?;
+    for (_, handoff) in &entries {
+        let event = &handoff.event;
+        if !handoff.skip_trace {
+            insert(&transaction, event)?;
+        }
+        if let Some(path) = &handoff.rollout
+            && matches!(
+                event.kind.as_str(),
+                "turn.stop_observed" | "turn.interrupt_observed"
+            )
+            && let Some(frontend) = &event.frontend
+        {
+            codex_rollout::schedule(&transaction, frontend.id(), event, Some(path.clone()))?;
+        }
     }
     transaction.commit()?;
     for (path, _) in &entries {

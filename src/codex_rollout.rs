@@ -109,6 +109,34 @@ fn candidate_name(path: &Path, session: &str) -> bool {
             })
 }
 
+pub(crate) fn handoff_path_in_scope(root: &Path, path: &Path, session: &str) -> bool {
+    if !candidate_name(path, session)
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    // The Collector resolves and checks the actual file after the Hook returns.
+    #[cfg(windows)]
+    {
+        fn local_path(path: &Path) -> Option<String> {
+            let raw = path.to_str()?;
+            let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+            (raw.as_bytes().get(1) == Some(&b':'))
+                .then(|| raw.replace('\\', "/").to_ascii_lowercase())
+        }
+        local_path(path)
+            .zip(local_path(root))
+            .is_some_and(|(path, root)| {
+                path.strip_prefix(root.trim_end_matches('/'))
+                    .is_some_and(|tail| tail.starts_with('/'))
+            })
+    }
+    #[cfg(not(windows))]
+    path.starts_with(root)
+}
+
 pub(crate) fn scoped_file(root: &Path, path: &Path, session: &str) -> Result<Option<File>> {
     if !candidate_name(path, session) {
         return Ok(None);

@@ -263,11 +263,31 @@ pub fn capture_codex(
         model_metric: None,
     };
     if !decision.details
-        && matches!(binding.as_str(), "codex-cli" | "codex-desktop")
-        && matches!(kind, "tool.started" | "tool.result_observed")
-        && codex_tool_handoff::publish(home, &event).unwrap_or(false)
+        && codex_tool_handoff::supported_kind(kind)
+        && let Some(frontend) = event.frontend.as_ref().filter(|frontend| {
+            codex_tool_handoff::supported_frontend(frontend) && frontend.id() == binding
+        })
     {
-        return Ok(());
+        let rollout = if reconcile {
+            hook.transcript_path
+                .as_deref()
+                .zip(
+                    codex_tool_handoff::rollout_root(home, frontend)
+                        .ok()
+                        .flatten(),
+                )
+                .filter(|(path, root)| {
+                    codex_rollout::handoff_path_in_scope(root, Path::new(path), &event.session_id)
+                })
+                .map(|(path, _)| Some(path))
+        } else {
+            Some(None)
+        };
+        if let Some(rollout) = rollout
+            && codex_tool_handoff::publish(home, &event, capture, rollout).unwrap_or(false)
+        {
+            return Ok(());
+        }
     }
     let mut db = match existing_connection {
         Some(db) => db,
@@ -1003,7 +1023,18 @@ mod tests {
         queue_confirmed_turns(&home).unwrap();
         assert!(!home.queue_path().is_dir());
         set_codex_rollout_root(&home, &frontend, &sessions).unwrap();
+        let mut db = writable(&home).unwrap();
+        let held = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
         capture_codex(&home, Some(frontend), "Stop", hook.as_slice()).unwrap();
+        let candidate_count: usize = held
+            .query_row("SELECT COUNT(*) FROM codex_rollout_candidates", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(candidate_count, 0);
+        held.rollback().unwrap();
         queue_confirmed_turns(&home).unwrap();
         assert!(!home.queue_path().is_dir());
 
@@ -1014,6 +1045,12 @@ mod tests {
         let rows = recent(&home, Some(&session), 10).unwrap();
         assert_eq!(rows[0].kind, "turn.completed");
         assert_eq!(rows[0].source.as_deref(), Some("codex-rollout"));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.kind == "turn.completed")
+                .count(),
+            1
+        );
         let serialized = serde_json::to_string(&rows).unwrap();
         assert!(!serialized.contains("omit-text"));
         assert!(!serialized.contains("rollout-fixture-"));
