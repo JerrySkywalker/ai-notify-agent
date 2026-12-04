@@ -1,15 +1,17 @@
 use anyhow::Result;
 use rusqlite::{Connection, Statement};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use crate::{
-    capture_catalog::Source,
+    capture_catalog::{Key, Source},
     capture_policy::Policy,
     codex_lifecycle::CodexFrontend,
     hooks::Frontend,
     queue,
     trace::{self, TerminalObservation, TerminalSource, TraceEvent, field},
+    trace_details::{Entry, Preview},
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -72,16 +74,17 @@ impl Batch {
 }
 
 #[derive(Deserialize)]
-struct Line {
+struct Line<'a> {
     timestamp: String,
     ordinal: Option<u64>,
     #[serde(rename = "type")]
     event: String,
-    payload: Payload,
+    #[serde(borrow)]
+    payload: Payload<'a>,
 }
 
 #[derive(Deserialize)]
-struct Payload {
+struct Payload<'a> {
     #[serde(rename = "type")]
     event: Option<String>,
     turn_id: Option<String>,
@@ -90,6 +93,14 @@ struct Payload {
     call_id: Option<String>,
     item: Option<Item>,
     error: Option<serde::de::IgnoredAny>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +124,7 @@ pub(super) fn collect(
     session: &str,
     since: i64,
     batch: &mut Batch,
-) -> Result<()> {
+) -> Result<Vec<Entry>> {
     let frontend = batch
         .state
         .frontend
@@ -129,13 +140,16 @@ pub(super) fn collect(
     let mut stamp =
         db.prepare_cached("SELECT CAST(round(unixepoch(?1, 'subsec') * 1000) AS INTEGER)")?;
     let mut offset = batch.first_byte;
+    let mut details = Vec::new();
     for bytes in batch.bytes.split_inclusive(|byte| *byte == b'\n') {
-        if let Ok(line) = serde_json::from_slice::<Line>(bytes) {
-            observe(&context, &mut stamp, &mut batch.state, line, offset)?;
+        if let Ok(line) = serde_json::from_slice::<Line<'_>>(bytes)
+            && let Some(entry) = observe(&context, &mut stamp, &mut batch.state, line, offset)?
+        {
+            details.push(entry);
         }
         offset += bytes.len() as u64;
     }
-    Ok(())
+    Ok(details)
 }
 
 struct Marker<'a> {
@@ -151,9 +165,9 @@ fn observe(
     context: &Context<'_>,
     stamp: &mut Statement<'_>,
     stream: &mut StreamState,
-    line: Line,
+    line: Line<'_>,
     offset: u64,
-) -> Result<()> {
+) -> Result<Option<Entry>> {
     let Line {
         timestamp,
         ordinal,
@@ -162,7 +176,7 @@ fn observe(
     } = line;
     let native = payload.event.as_deref().unwrap_or(&event);
     let at: Option<i64> = stamp.query_row([&timestamp], |row| row.get(0))?;
-    let Some(at) = at else { return Ok(()) };
+    let Some(at) = at else { return Ok(None) };
     let event_turn = field(payload.turn_id, 512);
     if event == "event_msg" && matches!(native, "task_started" | "turn_started") {
         stream.active_turn.clone_from(&event_turn);
@@ -206,10 +220,10 @@ fn observe(
                 )?;
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     if at < context.since {
-        return Ok(());
+        return Ok(None);
     }
     let turn = event_turn.as_deref().or(stream.active_turn.as_deref());
     let name = field(payload.name, 128);
@@ -249,14 +263,13 @@ fn observe(
         {
             ("tool.output_observed", call_id.as_deref(), 0)
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    let capture = context
+    let decision = context
         .policy
-        .decision(context.frontend.id(), Source::Rollout, kind)
-        .capture;
-    if !capture {
-        return Ok(());
+        .decision(context.frontend.id(), Source::Rollout, kind);
+    if !decision.capture {
+        return Ok(None);
     }
     let marker = Marker {
         kind,
@@ -270,10 +283,32 @@ fn observe(
             None
         },
     };
-    store(context, at, marker_key, marker)
+    let id = store(context, at, marker_key, marker)?;
+    if !decision.details {
+        return Ok(None);
+    }
+    let value = match (event.as_str(), native) {
+        ("event_msg", "user_message") => payload.message,
+        ("response_item", "function_call") => payload.arguments,
+        ("response_item", "custom_tool_call") => payload.input,
+        ("response_item", "function_call_output" | "custom_tool_call_output") => payload.output,
+        _ => None,
+    };
+    Ok(id
+        .zip(value.and_then(Preview::from_json))
+        .map(|(id, preview)| Entry {
+            id,
+            key: Key {
+                client: context.frontend.id().into(),
+                source: Source::Rollout,
+                action: kind.into(),
+            },
+            observed_at: at,
+            preview,
+        }))
 }
 
-fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result<()> {
+fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result<Option<Uuid>> {
     let marker_key = serde_json::to_vec(&(
         "ainotify:codex-passive",
         context.session,
@@ -287,11 +322,12 @@ fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result
     } else {
         "session_origin"
     };
-    trace::insert(
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, &marker_key);
+    let inserted = trace::insert(
         context.db,
         &TraceEvent {
             schema_version: 1,
-            id: Uuid::new_v5(&Uuid::NAMESPACE_URL, &marker_key),
+            id,
             tool: "codex".into(),
             frontend: Some(context.frontend.clone()),
             kind: marker.kind.into(),
@@ -314,7 +350,7 @@ fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result
             status: None,
         },
     )?;
-    Ok(())
+    Ok(inserted.then_some(id))
 }
 
 #[cfg(test)]

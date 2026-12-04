@@ -6,7 +6,7 @@ use std::{
 use ai_notify_agent::{
     Config, Home, Tool, capture_policy, codex_lifecycle, codex_passive, config,
     hooks::{self, Action},
-    queue, trace_query,
+    queue, trace_details, trace_query,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -204,6 +204,45 @@ pub async fn trace_turn_anchor(
         })
         .await
         .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_local_detail(
+    collector: State<'_, Collector>,
+    id: String,
+) -> Reply<Option<trace_details::Preview>> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || trace_details::read(&home, &id))
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_detail_preferences(
+    collector: State<'_, Collector>,
+    preferences: Option<trace_details::Preferences>,
+) -> Reply<trace_details::Preferences> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || match preferences {
+            Some(prefs) => trace_details::save(&home, prefs),
+            None => trace_details::preferences(&home),
+        })
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+#[tauri::command]
+pub async fn trace_clear_details(collector: State<'_, Collector>) -> Reply<usize> {
+    let home = collector.home.clone();
+    reply(
+        tauri::async_runtime::spawn_blocking(move || trace_details::clear(&home))
+            .await
+            .map_err(|error| error.to_string())?,
     )
 }
 

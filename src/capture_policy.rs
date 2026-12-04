@@ -17,6 +17,8 @@ pub struct Decision {
     pub notify: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub details: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,7 @@ fn default_for(client: &str, source: Source, action: &str) -> Decision {
         capture: true,
         notify: capture_catalog::notification_available(client, source, action),
         silent: false,
+        details: false,
     }
 }
 
@@ -44,6 +47,8 @@ pub(crate) struct Policy {
     revision: u32,
     active: Vec<Rule>,
     previous: Option<Vec<Rule>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detail_enrollments: Vec<(Key, i64)>,
 }
 
 impl Policy {
@@ -58,6 +63,28 @@ impl Policy {
                 rule.key.client == client && rule.key.source == source && rule.key.action == action
             })
             .map_or_else(|| default_for(client, source, action), |rule| rule.decision)
+    }
+
+    pub(crate) fn details_since(&self, key: &Key) -> Option<i64> {
+        self.detail_enrollments
+            .iter()
+            .find(|(enabled, _)| enabled == key)
+            .map(|(_, at)| *at)
+    }
+
+    fn refresh_detail_enrollments(&mut self) {
+        let applied_at = crate::queue::now();
+        self.detail_enrollments = self
+            .active
+            .iter()
+            .filter(|rule| rule.decision.details)
+            .map(|rule| {
+                (
+                    rule.key.clone(),
+                    self.details_since(&rule.key).unwrap_or(applied_at),
+                )
+            })
+            .collect();
     }
 
     pub(crate) fn silent_completion(&self, client: &str) -> bool {
@@ -141,6 +168,10 @@ fn normalize(edit: Edit, revision: u32) -> Result<Vec<Rule>> {
             "Relay delivery requires an enabled action with a confirmed terminal source"
         );
         ensure!(
+            !rule.decision.details || (rule.decision.capture && capability.details),
+            "local details require an enabled source and action that provide them"
+        );
+        ensure!(
             indexed.insert(rule.key, rule.decision).is_none(),
             "duplicate capture rule"
         );
@@ -190,6 +221,7 @@ fn change(home: &Home, update: impl FnOnce(&mut Policy) -> Result<bool>) -> Resu
         .context("another process is saving the capture policy; retry")?;
     let mut policy = Policy::load(home)?;
     if update(&mut policy)? {
+        policy.refresh_detail_enrollments();
         policy.revision = policy
             .revision
             .checked_add(1)
@@ -246,6 +278,7 @@ mod tests {
                     capture: false,
                     notify,
                     silent: false,
+                    details: false,
                 },
             }],
         };

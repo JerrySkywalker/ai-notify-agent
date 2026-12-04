@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { bridge, type TraceClient, type TraceEvent, type TraceSession, type TraceWindow } from './bridge'
+  import { bridge, type TraceClient, type TraceDetail, type TraceEvent, type TraceSession, type TraceWindow } from './bridge'
   import { readTraceView, saveTraceView, viewKey, type TraceView } from './trace-view'
 
   let { chinese, detached = false }: { chinese: boolean; detached?: boolean } = $props()
@@ -13,6 +13,8 @@
   let result = $state<TraceWindow>()
   let selected = $state('')
   let inspectorOpen = $state(false)
+  let localDetail = $state<{ id: string; detail: TraceDetail | null; failed?: boolean }>()
+  let detailRefresh = $state(0)
   let failure = $state('')
   let loading = $state(false)
   let appended = $state(false)
@@ -25,6 +27,9 @@
   })
   const visible = $derived(result?.rows ?? [])
   const inspected = $derived(visible.find(event => event.id === selected))
+  const detailActions = new Set(['turn.input', 'turn.input_observed', 'tool.started', 'tool.result_observed', 'tool.call_observed', 'tool.output_observed'])
+  const detailId = $derived(inspectorOpen && inspected?.tool === 'codex' && detailActions.has(inspected.kind)
+    ? inspected.id : '')
   const labels: Record<string, [string, string]> = {
     'session.started': ['会话开始', 'Session started'],
     'session.ended': ['会话结束', 'Session ended'],
@@ -171,6 +176,20 @@
     untrack(() => { void loadSessions() })
   })
   $effect(() => {
+    const id = detailId
+    void detailRefresh
+    if (!id) {
+      localDetail = undefined
+      return
+    }
+    let current = true
+    bridge.traceLocalDetail(id).then(
+      detail => { if (current) localDetail = { id, detail } },
+      () => { if (current) localDetail = { id, detail: null, failed: true } },
+    )
+    return () => { current = false }
+  })
+  $effect(() => {
     void [view.scope.client_id, view.scope.session_id, view.minutes, view.group, view.end]
     selected = ''
     inspectorOpen = false
@@ -192,7 +211,11 @@
     const events = window.setInterval(() => {
       if (!loading && !appended && view.end === null) void loadWindow()
     }, 1500)
-    const directory = window.setInterval(() => { void loadClients(); void loadSessions() }, 6500)
+    const directory = window.setInterval(() => {
+      void loadClients()
+      void loadSessions()
+      if (detailId) detailRefresh += 1
+    }, 6500)
     return () => {
       alive = false
       window.clearInterval(events)
@@ -299,6 +322,19 @@
     </div>
     <div id="trace-inspector-panel" hidden={!inspectorOpen}>
       {#if inspected}
+        {#if detailId && localDetail?.id === detailId}
+          <section class="local-detail">
+            <strong>{chinese ? '本机正文' : 'Local content'}</strong>
+            {#if localDetail.detail}
+              {#if localDetail.detail.truncated}<small>{chinese ? '仅显示前 4 KiB' : 'First 4 KiB only'}</small>{/if}
+              <pre>{localDetail.detail.text}</pre>
+            {:else}
+              <small>{localDetail.failed
+                ? (chinese ? '本机正文暂时无法读取。' : 'Local content temporarily unavailable.')
+                : (chinese ? '没有可查看的本机正文。' : 'No local content available.')}</small>
+            {/if}
+          </section>
+        {/if}
         <dl>
           <dt>{chinese ? '来源' : 'Source'}</dt><dd>{inspected.source ?? inspected.tool}</dd>
           {#if inspected.frontend_basis === 'session_origin'}
@@ -351,6 +387,9 @@
   .inspector-bar { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: center; gap: 6px; }
   .inspector-bar small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   #trace-inspector-panel { max-height: clamp(70px, 23vh, 180px); overflow: auto; }
+  .local-detail { padding: 6px; border-bottom: 1px solid var(--border); }
+  .local-detail small { display: block; }
+  .local-detail pre { margin: 5px 0 0; max-height: 5.5em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 8px; margin: 5px; }
   dd { margin: 0; }
 </style>

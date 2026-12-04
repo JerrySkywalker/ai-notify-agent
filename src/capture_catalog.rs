@@ -193,6 +193,8 @@ pub struct Capability {
     pub evidence: Evidence,
     pub editable: bool,
     pub notify: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub details: bool,
 }
 
 type Labels = (&'static str, &'static str);
@@ -265,6 +267,18 @@ fn row(
         evidence,
         editable,
         notify: editable && notification_available(client, source, action),
+        details: editable
+            && matches!(client, "codex" | "codex-desktop" | "codex-cli")
+            && matches!(
+                (source, action),
+                (
+                    Source::Hook,
+                    "turn.input" | "tool.started" | "tool.result_observed"
+                ) | (
+                    Source::Rollout,
+                    "turn.input_observed" | "tool.call_observed" | "tool.output_observed"
+                )
+            ),
     }
 }
 

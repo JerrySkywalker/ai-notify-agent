@@ -57,9 +57,11 @@ export type TraceRequest = {
   scope: TraceScope; minutes: number; end: number | null; group: string;
   older: TraceCursor | null; known_revision: number | null
 }
+export type TraceDetail = { text: string; truncated: boolean }
+export type TraceDetailPreferences = { days: number; entries: number }
 export type CaptureSource = 'hook' | 'app_server' | 'rollout' | 'opencode_stream' | 'agy_stream' | 'plugin' | 'acp'
 export type CaptureKey = { client: string; source: CaptureSource; action: string }
-export type CaptureDecision = { capture: boolean; notify: boolean; silent?: boolean }
+export type CaptureDecision = { capture: boolean; notify: boolean; silent?: boolean; details?: boolean }
 export type CaptureRule = { key: CaptureKey; decision: CaptureDecision }
 export type CaptureChange = { key: CaptureKey; before: CaptureDecision; after: CaptureDecision }
 export type CaptureState = { revision: number; rules: CaptureRule[]; can_rollback: boolean }
@@ -67,7 +69,7 @@ export type Capability = {
   key: CaptureKey; native: string; zh: string; en: string
   condition_zh: string; condition_en: string
   evidence: 'runtime_inventory' | 'local_replay' | 'native_local' | 'adapter_implemented' | 'protocol_reference' | 'requires_synchronous_hook'
-  editable: boolean; notify: boolean
+  editable: boolean; notify: boolean; details?: boolean
 }
 export type CaptureConfiguration = {
   state: CaptureState; clients: { id: string; name: string }[]; capabilities: Capability[]
@@ -117,6 +119,10 @@ export const bridge = {
   traceSessions: async (scope: TraceScope, search: string): Promise<{ rows: TraceSession[]; more: boolean }> =>
     native ? invoke('trace_sessions', { scope, search }) : { rows: [], more: false },
   traceWindow: (query: TraceRequest): Promise<TraceWindow> => invoke('trace_window', { query }),
+  traceLocalDetail: (id: string): Promise<TraceDetail | null> => invoke('trace_local_detail', { id }),
+  traceDetailPreferences: (preferences?: TraceDetailPreferences): Promise<TraceDetailPreferences> =>
+    invoke('trace_detail_preferences', { preferences: preferences ?? null }),
+  traceClearDetails: (): Promise<number> => invoke('trace_clear_details'),
   traceTurnAnchor: (scope: TraceScope, turn: string): Promise<number | null> => invoke('trace_turn_anchor', { scope, turn }),
   openTrace: async (): Promise<void> => {
     if (native) return invoke('open_trace')

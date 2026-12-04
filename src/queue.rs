@@ -255,15 +255,22 @@ pub(crate) fn queue_confirmed_turn(
 }
 
 pub(crate) fn read_hook_input<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
+    let bytes = read_hook_bytes(input)?;
+    Ok(serde_json::from_slice(hook_json(&bytes))?)
+}
+
+pub(crate) fn read_hook_bytes(input: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input.take(HOOK_LIMIT + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(
         bytes.len() as u64 <= HOOK_LIMIT,
         "hook payload exceeded local input limit"
     );
-    Ok(serde_json::from_slice(
-        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
-    )?)
+    Ok(bytes)
+}
+
+pub(crate) fn hook_json(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
 }
 
 fn codex_stop_key(session: Option<&str>, turn: Option<&str>) -> Option<Uuid> {
@@ -628,6 +635,9 @@ impl Worker {
     }
 
     pub fn once(&self) -> Result<usize> {
+        if crate::trace_details::expire(&self.home).is_err() {
+            eprintln!("AINotify trace: local detail expiry will retry");
+        }
         if crate::trace::queue_confirmed_turns(&self.home).is_err() {
             eprintln!("AINotify trace: confirmed turns remain pending");
         }

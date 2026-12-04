@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { bridge, native, type Capability, type CaptureChange, type CaptureConfiguration, type CaptureDecision,
-    type CaptureKey, type CaptureRule, type CaptureSource, type CaptureState, type CodexPassiveStatus } from './bridge'
+    type CaptureKey, type CaptureRule, type CaptureSource, type CaptureState, type CodexPassiveStatus, type TraceDetailPreferences } from './bridge'
 
   let { chinese, openHooks }: { chinese: boolean; openHooks: () => void } = $props()
   const text = (zh: string, en: string) => chinese ? zh : en
@@ -32,12 +32,17 @@
   type Batch = 'enable' | 'hook' | 'passive' | 'disable' | 'local' | 'silent' | 'notify'
   const rowId = (key: CaptureKey) => [key.client, key.source, key.action].join('/')
   const pairsMatch = (a: CaptureDecision, b: CaptureDecision) =>
-    a.capture === b.capture && a.notify === b.notify && Boolean(a.silent) === Boolean(b.silent)
+    a.capture === b.capture && a.notify === b.notify && Boolean(a.silent) === Boolean(b.silent) &&
+    Boolean(a.details) === Boolean(b.details)
   const defaultDecision = (row: Capability): CaptureDecision => ({ capture: row.editable, notify: row.notify })
   const privateMode = (source: CaptureSource) => source === 'app_server' || source === 'rollout' || source === 'opencode_stream' || source === 'agy_stream'
 
   let configuration = $state<CaptureConfiguration>()
   let passive = $state<CodexPassiveStatus>()
+  let detailPreferences = $state<TraceDetailPreferences>()
+  let detailDays = $state<number | undefined>()
+  let detailEntries = $state<number | undefined>()
+  let confirmClear = $state(false)
   let draft = $state<Record<string, CaptureRule>>({})
   let client = $state('codex-desktop')
   let source = $state('')
@@ -50,6 +55,9 @@
   let error = $state('')
   let feedback = $state('')
   const active = $derived(Object.fromEntries((configuration?.state.rules ?? []).map(rule => [rowId(rule.key), rule])))
+  const validRetention = $derived(detailDays !== undefined && detailEntries !== undefined &&
+    Number.isInteger(detailDays) && Number.isInteger(detailEntries) &&
+    detailDays >= 1 && detailDays <= 30 && detailEntries >= 1 && detailEntries <= 1024)
   const draftChanges = $derived((configuration?.capabilities ?? []).filter(row => row.editable &&
     !pairsMatch(decision(row, draft), decision(row, active))).length)
   const clientName = (id: string) => configuration?.clients.find(item => item.id === id)?.name ?? id
@@ -106,12 +114,12 @@
     for (const row of picked) {
       const current = decision(row, draft)
       if (batch === 'local' || batch === 'silent' || batch === 'notify') {
-        if (row.notify && current.capture) setDraft(row, { capture: true, notify: batch === 'notify', silent: batch === 'silent' }, rules)
+        if (row.notify && current.capture) setDraft(row, { ...current, notify: batch === 'notify', silent: batch === 'silent' }, rules)
       } else {
         if (batch === 'hook' && row.key.source !== 'hook') continue
         if (batch === 'passive' && !privateMode(row.key.source)) continue
         setDraft(row, { capture: batch !== 'disable', notify: batch !== 'disable' && current.notify,
-          silent: batch !== 'disable' && current.silent }, rules)
+          silent: batch !== 'disable' && current.silent, details: batch !== 'disable' && current.details }, rules)
       }
     }
     draft = rules
@@ -119,10 +127,37 @@
     feedback = ''
   }
 
-  function describe(value: CaptureDecision) {
+  function describeDelivery(value: CaptureDecision) {
     if (!value.capture) return text('关闭', 'Off')
     if (value.silent) return text('静默同步', 'Sync silently')
     return value.notify ? text('同步并提醒', 'Sync and notify') : text('仅本机', 'Local only')
+  }
+
+  function describe(value: CaptureDecision) {
+    const mode = describeDelivery(value)
+    return value.details ? `${mode} · ${text('含本机正文', 'with local content')}` : mode
+  }
+
+  function readDetailPreferences(preferences: TraceDetailPreferences) {
+    detailPreferences = preferences
+    detailDays = preferences.days
+    detailEntries = preferences.entries
+  }
+
+  function saveDetailPreferences() {
+    return run(async () => {
+      if (!validRetention || detailDays === undefined || detailEntries === undefined) return
+      readDetailPreferences(await bridge.traceDetailPreferences({ days: detailDays, entries: detailEntries }))
+      feedback = text('本机正文留存已保存。', 'Local content retention saved.')
+    })
+  }
+
+  function clearDetails() {
+    return run(async () => {
+      const deleted = await bridge.traceClearDetails()
+      confirmClear = false
+      feedback = text(`已清理 ${deleted} 条本机正文。`, `Cleared ${deleted} local content entries.`)
+    })
   }
 
   async function run(operation: () => Promise<void>) {
@@ -141,6 +176,7 @@
       resetDraft(configuration.state)
       selected = []
       passive = await bridge.codexPassiveStatus()
+      readDetailPreferences(await bridge.traceDetailPreferences())
     })
   }
 
@@ -199,11 +235,31 @@
       <details class="surface passive-card">
         <summary>{text('Codex 无 Hook 日志采集', 'Codex transcript capture without hooks')} · {passive.directory ? text('已启用', 'Enabled') : text('已停用', 'Disabled')}</summary>
         <div class="passive-options">
-          <small>{text('只采集启用后写入的事件元数据。', 'Capture metadata for events written after enrollment.')}</small>
+          <small>{text('采集启用后的新事件。正文按下方能力表单独开启。', 'Capture new events after enrollment. Enable content separately in the capability table.')}</small>
           <button class="secondary" type="button" onclick={togglePassive} disabled={busy}>
             {passive.directory ? text('停止日志采集', 'Stop transcript capture') : text('启用日志采集', 'Enable transcript capture')}
           </button>
           <code>{passive.directory ?? passive.suggested_directory}</code>
+        </div>
+      </details>
+    {/if}
+    {#if detailPreferences}
+      <details class="surface passive-card">
+        <summary>{text('本机正文留存', 'Local content retention')} · {detailPreferences.days} {text('天', 'days')} · {detailPreferences.entries} {text('条', 'entries')}</summary>
+        <div class="passive-options">
+          <label>{text('保留天数', 'Retention days')}<input type="number" min="1" max="30" bind:value={detailDays} disabled={busy} /></label>
+          <label>{text('最多条数', 'Maximum entries')}<input type="number" min="1" max="1024" bind:value={detailEntries} disabled={busy} /></label>
+          <button type="button" class="secondary" onclick={saveDetailPreferences}
+            disabled={busy || !validRetention || (detailDays === detailPreferences.days && detailEntries === detailPreferences.entries)}>
+            {text('保存留存', 'Save retention')}
+          </button>
+          {#if confirmClear}
+            <button type="button" class="secondary" onclick={() => confirmClear = false} disabled={busy}>{text('取消', 'Cancel')}</button>
+            <button type="button" class="secondary" onclick={clearDetails} disabled={busy}>{text('确认清空正文', 'Confirm clear content')}</button>
+          {:else}
+            <button type="button" class="secondary" onclick={() => confirmClear = true} disabled={busy}>{text('清空正文', 'Clear content')}</button>
+          {/if}
+          <small>{text('正文仅供本机检查器查看。缩短留存或降低条数会清理超限正文。', 'Only the local inspector can view content. Lowering either limit removes excess content.')}</small>
         </div>
       </details>
     {/if}
@@ -295,17 +351,24 @@
                 <td>{#if row.editable}
                   <input type="checkbox" aria-label={text('采集', 'Capture') + ' ' + row.native} checked={current.capture} disabled={busy}
                     onchange={event => editRow(row, { capture: event.currentTarget.checked, notify: event.currentTarget.checked && current.notify,
-                      silent: event.currentTarget.checked && current.silent })} />
+                      silent: event.currentTarget.checked && current.silent, details: event.currentTarget.checked && current.details })} />
+                  {#if row.details}
+                    <label><input type="checkbox" aria-label={text('本机正文', 'Local content') + ' ' + row.native}
+                      checked={Boolean(current.details)} disabled={busy || !current.capture}
+                      onchange={event => editRow(row, { ...current, details: event.currentTarget.checked })} />
+                      {text('本机正文', 'Local content')}
+                    </label>
+                  {/if}
                   {#if !pairsMatch(current, live)}<small>{text('当前', 'Active')} · {describe(live)}</small>{/if}
                 {:else}<small>{text('只读', 'Read only')}</small>{/if}</td>
                 <td>{#if row.notify && current.capture}
                   <select aria-label={text('投递', 'Delivery') + ' ' + row.native} value={current.silent ? 'silent' : current.notify ? 'notify' : 'local'} disabled={busy}
-                    onchange={event => editRow(row, { capture: true, notify: event.currentTarget.value === 'notify', silent: event.currentTarget.value === 'silent' })}>
+                    onchange={event => editRow(row, { ...current, notify: event.currentTarget.value === 'notify', silent: event.currentTarget.value === 'silent' })}>
                     <option value="local">{text('仅本机', 'Local only')}</option>
                     <option value="silent">{text('静默同步', 'Sync silently')}</option>
                     <option value="notify">{text('同步并提醒', 'Sync and notify')}</option>
                   </select>
-                {:else}<small>{row.editable ? describe(current) : '—'}</small>{/if}</td>
+                {:else}<small>{row.editable ? describeDelivery(current) : '—'}</small>{/if}</td>
               </tr>
             {:else}
               <tr><td colspan="6" class="empty">{text('没有符合筛选条件的能力。', 'No capabilities match these filters.')}</td></tr>
@@ -334,7 +397,7 @@
   label { display: flex; align-items: center; gap: 4px; }
   .views label { flex-wrap: wrap; }
   .views :is(select, input) { flex: 1; }
-  .capture-sources select, .capture-sources input[type='search'] { min-width: 0; max-width: 100%; border: 1px solid var(--border); border-radius: 5px; padding: 4px; color: var(--text); background: var(--surface); font-size: 12px; }
+  .capture-sources select, .capture-sources :is(input[type='search'], input[type='number']) { min-width: 0; max-width: 100%; border: 1px solid var(--border); border-radius: 5px; padding: 4px; color: var(--text); background: var(--surface); font-size: 12px; }
   .capture-sources input[type='checkbox'] { accent-color: var(--accent); flex: 0 0 auto; }
   .capture-sources .preview { padding: 6px 8px; }
   .preview-heading strong { margin-inline-end: auto; }

@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::trace_details;
 use crate::{Home, Tool, capture_policy::Policy, codex_rollout, queue, trace};
 use records::{Batch, StreamState};
 
@@ -332,6 +333,7 @@ fn read_batch(scope: &Enrollment, cursor: &Cursor) -> Result<Option<Batch>> {
 }
 
 fn collect_file(
+    home: &Home,
     db: &mut Connection,
     policy: &Policy,
     scope: &Enrollment,
@@ -343,33 +345,39 @@ fn collect_file(
     if !still_enrolled(&tx, scope)? {
         return Ok(());
     }
-    match batch {
+    let details = match batch {
         Some(mut batch) => {
-            records::collect(&tx, policy, &cursor.session, scope.enabled_at, &mut batch)?;
+            let details =
+                records::collect(&tx, policy, &cursor.session, scope.enabled_at, &mut batch)?;
             tx.execute(
                 "UPDATE codex_passive_files SET offset = ?2, stream_state = ?3, ready = ?4, checked_at = ?5 WHERE path = ?1",
                 params![cursor.path, batch.offset, serde_json::to_string(&batch.state)?, batch.more, now],
             )?;
+            details
         }
         None => {
             tx.execute(
                 "UPDATE codex_passive_files SET ready = 0, checked_at = ?2 WHERE path = ?1",
                 params![cursor.path, now],
             )?;
+            Vec::new()
         }
-    }
+    };
     tx.commit()?;
+    if trace_details::write(home, &details).is_err() {
+        eprintln!("AINotify trace: local transcript details could not be saved");
+    }
     Ok(())
 }
 
-pub(crate) fn tick(db: &mut Connection, policy: &Policy) -> Result<()> {
+pub(crate) fn tick(home: &Home, db: &mut Connection, policy: &Policy) -> Result<()> {
     let Some(scope) = enrollment(db)? else {
         return Ok(());
     };
     let now = queue::now();
     discover(db, &scope, now)?;
     for cursor in next_files(db)? {
-        collect_file(db, policy, &scope, &cursor, now)?;
+        collect_file(home, db, policy, &scope, &cursor, now)?;
     }
     Ok(())
 }
@@ -431,7 +439,7 @@ mod tests {
         trace::prepare(&home).unwrap();
         let mut db = trace::writable(&home).unwrap();
         let rules = Policy::load(&home).unwrap();
-        tick(&mut db, &rules).unwrap();
+        tick(&home, &mut db, &rules).unwrap();
         assert!(trace::recent(&home, None, 10).unwrap().is_empty());
         enable(&home, Some(&root)).unwrap();
         db.execute(
@@ -439,7 +447,7 @@ mod tests {
             [],
         )
         .unwrap();
-        tick(&mut db, &rules).unwrap();
+        tick(&home, &mut db, &rules).unwrap();
         let rows = trace::recent(&home, Some(&session), 10).unwrap();
         assert_eq!(
             rows.iter()
@@ -464,7 +472,7 @@ mod tests {
         let mut db = trace::writable(&home).unwrap();
         db.execute("UPDATE codex_passive SET last_discovered_at = 0", [])
             .unwrap();
-        tick(&mut db, &rules).unwrap();
+        tick(&home, &mut db, &rules).unwrap();
         let recorded = trace::recent(&home, Some(&session), 10).unwrap();
         assert_eq!(recorded[0].kind, "turn.completed");
         assert_eq!(recorded.len(), 3);
@@ -516,7 +524,7 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        tick(&mut db, &rules).unwrap();
+        tick(&home, &mut db, &rules).unwrap();
         assert_eq!(trace::recent(&home, Some(&session), 10).unwrap().len(), 3);
     }
 }

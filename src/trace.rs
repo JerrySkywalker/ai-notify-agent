@@ -8,20 +8,21 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use crate::{
     Home, Tool,
-    capture_catalog::{Source, hook_action},
+    capture_catalog::{Key, Source, hook_action},
     capture_policy::Policy,
     codex_passive, codex_rollout,
     config::{atomic_write, private_dir},
     hooks::Frontend,
-    queue, trace_query,
+    queue, trace_details, trace_query,
 };
 
 #[derive(Deserialize)]
-struct CodexHook {
+struct CodexHook<'a> {
     hook_event_name: String,
     session_id: String,
     turn_id: Option<String>,
@@ -35,6 +36,12 @@ struct CodexHook {
     trigger: Option<String>,
     status: Option<String>,
     transcript_path: Option<String>,
+    #[serde(borrow)]
+    prompt: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_response: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -171,7 +178,9 @@ pub fn capture_codex(
     expected: &str,
     input: impl Read,
 ) -> Result<()> {
-    let hook: CodexHook = queue::read_hook_input(input).context("invalid Codex trace payload")?;
+    let input = queue::read_hook_bytes(input)?;
+    let hook: CodexHook<'_> =
+        serde_json::from_slice(queue::hook_json(&input)).context("invalid Codex trace payload")?;
     ensure!(
         hook.hook_event_name == expected,
         "unexpected Codex trace event"
@@ -205,7 +214,20 @@ pub fn capture_codex(
         (frontend, basis)
     };
     let client = frontend.as_ref().map(Frontend::id).unwrap_or("codex");
-    let capture = policy.decision(client, Source::Hook, kind).capture;
+    let decision = policy.decision(client, Source::Hook, kind);
+    let capture = decision.capture;
+    let detail = if decision.details {
+        match expected {
+            "UserPromptSubmit" => hook.prompt,
+            "PreToolUse" => hook.tool_input,
+            "PostToolUse" => hook.tool_response,
+            _ => None,
+        }
+        .and_then(trace_details::Preview::from_json)
+        .map(|preview| (client.to_owned(), preview))
+    } else {
+        None
+    };
     let reconcile = matches!(kind, "turn.stop_observed" | "turn.interrupt_observed")
         && frontend.is_some()
         && hook.transcript_path.is_some()
@@ -233,17 +255,32 @@ pub fn capture_codex(
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
     };
-    retry_hook_write(deadline, || {
+    let inserted = retry_hook_write(deadline, || {
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if capture {
-            insert(&transaction, &event)?;
-        }
+        let inserted = capture && insert(&transaction, &event)?;
         if reconcile {
             codex_rollout::schedule(&transaction, &binding, &event, hook.transcript_path.clone())?;
         }
         transaction.commit()?;
-        Ok(())
-    })
+        Ok(inserted)
+    })?;
+    // Metadata and terminal reconciliation are already durable if optional detail storage fails.
+    if inserted && let Some((client, preview)) = detail {
+        let entry = trace_details::Entry {
+            id: event.id,
+            key: Key {
+                client,
+                source: Source::Hook,
+                action: kind.into(),
+            },
+            observed_at: event.observed_at_ms,
+            preview,
+        };
+        if trace_details::write(home, &[entry]).is_err() {
+            eprintln!("AINotify trace: local detail could not be saved");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn retry_hook_write<T>(
@@ -464,7 +501,7 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
     }
     if Policy::load(home)
         .and_then(|policy| {
-            if codex_passive::tick(&mut db, &policy).is_err() {
+            if codex_passive::tick(home, &mut db, &policy).is_err() {
                 eprintln!("AINotify trace: passive session discovery will retry on the next tick");
             }
             codex_rollout::resolve(&mut db, &policy)
