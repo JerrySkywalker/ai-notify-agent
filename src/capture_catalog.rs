@@ -47,6 +47,10 @@ pub const CLIENTS: &[Client] = &[
         name: "OpenCode CLI",
     },
     Client {
+        id: "opencode",
+        name: "OpenCode",
+    },
+    Client {
         id: "grok-desktop",
         name: "Grok Build Desktop",
     },
@@ -227,6 +231,7 @@ pub(crate) fn notification_available(client: &str, source: Source, action: &str)
     action == "turn.completed"
         && match source {
             Source::AppServer | Source::Rollout | Source::OpencodeStream => true,
+            Source::Plugin => matches!(client, "opencode" | "opencode-cli" | "opencode-desktop"),
             Source::Acp => matches!(client, "opencode-cli" | "opencode-desktop"),
             _ => false,
         }
@@ -557,14 +562,19 @@ pub fn catalog() -> Vec<Capability> {
                 ));
             }
         }
+    }
+    for client in ["opencode", "opencode-desktop", "opencode-cli"] {
         result.push(row(
             client,
             Plugin,
             "turn.completed",
             "session.execution.succeeded",
             ("轮次完成", "Turn completed"),
-            ("现有插件投递", "Existing plugin delivery"),
-            AdapterImplemented,
+            (
+                "OpenCode v2 插件确认最后一步正常结束，通过同一助手消息 ID 与事件流合并",
+                "OpenCode v2 plugin confirms a successful final step and joins the stream by assistant message ID",
+            ),
+            NativeLocal,
         ));
     }
     for (client, native) in [
