@@ -122,7 +122,7 @@ pub(crate) fn confirm(
     let id = event.id.to_string();
     let changed = transaction.execute(
         "INSERT OR IGNORE INTO opencode_terminal_sources(event_id, source, local_turn_id)
-         VALUES (?1, ?2, ?3)",
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM events WHERE id = ?1)",
         params![id, event.source, local_turn],
     )?;
     if changed != 0

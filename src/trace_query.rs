@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -325,7 +325,6 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
             break;
         }
         let event: TraceEvent = serde_json::from_str(&value)?;
-        let started_at = span_start(&db, &query.scope, &event)?;
         let confirmation_sources = if matches!(
             event.kind.as_str(),
             "turn.completed" | "turn.failed" | "turn.cancelled"
@@ -337,7 +336,7 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         };
         rows.push(Entry {
             event,
-            started_at,
+            started_at: None,
             confirmation_sources,
         });
         older = Some(cursor);
@@ -345,6 +344,7 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
     if !has_older {
         older = None;
     }
+    resolve_span_starts(&db, &query.scope, &mut rows)?;
     Ok(Window {
         start,
         end,
@@ -357,58 +357,104 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
     })
 }
 
-fn span_start(db: &Connection, scope: &Scope, event: &TraceEvent) -> Result<Option<i64>> {
+type SpanKey = (String, String, String);
+
+fn span_key(db: &Connection, event: &TraceEvent) -> Result<Option<SpanKey>> {
     let Some(turn) = event.turn_id.as_deref() else {
         return Ok(None);
     };
     let acp_turn: Option<String> = if event.tool == "opencode" && event.kind == "turn.completed" {
-        db.query_row(
+        db.prepare_cached(
             "SELECT local_turn_id FROM opencode_terminal_sources
              WHERE event_id = ?1 AND source = 'acp-v1' AND local_turn_id IS NOT NULL",
-            [event.id.to_string()],
-            |row| row.get(0),
-        )
+        )?
+        .query_row([event.id.to_string()], |row| row.get(0))
         .optional()?
     } else {
         None
     };
     let turn = acp_turn.as_deref().unwrap_or(turn);
-    let (kind, path, identifier) = match event.kind.as_str() {
+    let (kind, identifier) = match event.kind.as_str() {
         "turn.completed" | "turn.failed" | "turn.cancelled" | "turn.limited" | "turn.refused" => {
-            ("turn.input", "$.turn_id", turn)
+            ("turn.input", "")
         }
         "tool.result_observed" | "tool.completed" | "tool.failed" => {
             let Some(call) = event.call_id.as_deref() else {
                 return Ok(None);
             };
-            ("tool.started", "$.call_id", call)
+            ("tool.started", call)
         }
         "subagent.completed" => {
             let Some(agent) = event.agent_id.as_deref() else {
                 return Ok(None);
             };
-            ("subagent.started", "$.agent_id", agent)
+            ("subagent.started", agent)
         }
         _ => return Ok(None),
     };
-    let start = db
-        .query_row(
-            "SELECT min(seen_at) FROM events WHERE client_id = ?1 AND session_id = ?2
-           AND kind = ?3 AND seen_at <= ?4 AND json_extract(payload, '$.turn_id') = ?5
-           AND json_extract(payload, ?6) = ?7 HAVING count(*) = 1",
-            params![
-                scope.client_id,
-                scope.session_id,
-                kind,
-                event.observed_at_ms,
-                turn,
-                path,
-                identifier
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(start)
+    Ok(Some((
+        kind.to_owned(),
+        turn.to_owned(),
+        identifier.to_owned(),
+    )))
+}
+
+fn resolve_span_starts(db: &Connection, scope: &Scope, entries: &mut [Entry]) -> Result<()> {
+    let keys = entries
+        .iter()
+        .map(|entry| span_key(db, &entry.event))
+        .collect::<Result<Vec<_>>>()?;
+    let requested = keys.iter().flatten().collect::<Vec<_>>();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let latest = entries.iter().map(|entry| entry.event.observed_at_ms).max();
+    let mut statement = db.prepare(
+        "SELECT kind, json_extract(payload, '$.turn_id') AS turn,
+                CASE kind
+                    WHEN 'tool.started' THEN json_extract(payload, '$.call_id')
+                    WHEN 'subagent.started' THEN json_extract(payload, '$.agent_id')
+                    ELSE '' END AS identifier,
+                seen_at
+         FROM events
+         WHERE client_id = ?1 AND session_id = ?2 AND seen_at <= ?3
+           AND kind IN ('turn.input', 'tool.started', 'subagent.started')
+           AND (kind, turn, identifier) IN (
+               SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                      json_extract(value, '$[2]') FROM json_each(?4)
+           )",
+    )?;
+    let candidates = statement.query_map(
+        params![
+            scope.client_id,
+            scope.session_id,
+            latest,
+            serde_json::to_string(&requested)?
+        ],
+        |row| {
+            let key: SpanKey = (row.get(0)?, row.get(1)?, row.get(2)?);
+            Ok((key, row.get::<_, i64>(3)?))
+        },
+    )?;
+    // Two starts before an endpoint are ambiguous. Keep only the two earliest per identity.
+    let mut starts = HashMap::<SpanKey, [Option<i64>; 2]>::new();
+    for candidate in candidates {
+        let (key, at) = candidate?;
+        let [first, second] = starts.entry(key).or_default();
+        if first.is_none_or(|previous| at < previous) {
+            *second = *first;
+            *first = Some(at);
+        } else if second.is_none_or(|previous| at < previous) {
+            *second = Some(at);
+        }
+    }
+    for (entry, key) in entries.iter_mut().zip(keys) {
+        if let Some([first, second]) = key.as_ref().and_then(|key| starts.get(key)) {
+            let end = entry.event.observed_at_ms;
+            entry.started_at = first.filter(|at| *at <= end && second.is_none_or(|at| at > end));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

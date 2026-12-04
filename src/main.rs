@@ -399,8 +399,8 @@ fn main() -> Result<()> {
                         .context("Codex trace hook requires --event")?;
                     trace::capture_codex(&home, source, event, io::stdin().lock())
                 });
-                if result.is_err() {
-                    trace::note_capture_error(&home);
+                if let Err(error) = result {
+                    trace::note_capture_error(&home, &error);
                 }
                 println!("{{}}");
                 return Ok(());

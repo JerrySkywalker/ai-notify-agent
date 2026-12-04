@@ -1,11 +1,12 @@
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -104,7 +105,7 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
     event_id TEXT PRIMARY KEY REFERENCES events(id)
 );";
 
-pub(crate) const SCHEMA_VERSION: u32 = 7;
+pub(crate) const SCHEMA_VERSION: u32 = 8;
 
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -149,6 +150,9 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
                 event_id TEXT PRIMARY KEY REFERENCES events(id)
             );",
         )?;
+    }
+    if version < 8 {
+        crate::trace_retention::prepare(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction.commit()?;
@@ -176,7 +180,9 @@ pub fn capture_codex(
         hook_action(expected, hook.source.as_deref()).context("unregistered Codex trace event")?;
     let policy = Policy::load(home)?;
     let session_id = field(Some(hook.session_id), 512).context("missing Codex session identity")?;
-    let mut db = writable(home)?;
+    // Keep local retries inside the native handler's two-second background timeout.
+    let deadline = Instant::now() + Duration::from_millis(950);
+    let mut db = retry_hook_write(deadline, || open_writable(home, Duration::from_millis(100)))?;
     let binding = frontend
         .as_ref()
         .map(Frontend::id)
@@ -227,34 +233,58 @@ pub fn capture_codex(
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
     };
-    let transaction = db.transaction()?;
-    if capture {
-        insert(&transaction, &event)?;
+    retry_hook_write(deadline, || {
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if capture {
+            insert(&transaction, &event)?;
+        }
+        if reconcile {
+            codex_rollout::schedule(&transaction, &binding, &event, hook.transcript_path.clone())?;
+        }
+        transaction.commit()?;
+        Ok(())
+    })
+}
+
+fn retry_hook_write<T>(deadline: Instant, mut write: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        let result = write();
+        let contention = matches!(
+            result.as_ref().err().and_then(|error| error.downcast_ref::<rusqlite::Error>()),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        );
+        if !contention || Instant::now() >= deadline {
+            return result;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
-    if reconcile {
-        codex_rollout::schedule(&transaction, &binding, &event, hook.transcript_path)?;
-    }
-    transaction.commit()?;
-    Ok(())
 }
 
 pub(crate) fn writable(home: &Home) -> Result<Connection> {
+    open_writable(home, Duration::from_millis(15))
+}
+
+fn open_writable(home: &Home, busy_timeout: Duration) -> Result<Connection> {
     let db = Connection::open_with_flags(store_path(home), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(Duration::from_millis(15))?;
-    // Bound the data file independently of the sender's queue quota.
-    db.pragma_update(None, "max_page_count", 16384)?;
+    db.busy_timeout(busy_timeout)?;
     ensure_schema(&db)?;
+    // Migrate existing stores before applying the current write limit.
+    db.pragma_update(None, "max_page_count", crate::trace_retention::MAX_PAGES)?;
     Ok(db)
 }
 
 pub(crate) fn insert(db: &Connection, event: &TraceEvent) -> Result<bool> {
     db.execute(
-        "INSERT INTO events (id, session_id, payload) VALUES (?1, ?2, ?3)
+        "INSERT INTO events (id, session_id, payload)
+         SELECT ?1, ?2, ?3
+         WHERE NOT EXISTS (SELECT 1 FROM trace_retention WHERE slot = 1 AND through_at >= ?4)
          ON CONFLICT(id) DO NOTHING",
         params![
             event.id.to_string(),
             event.session_id,
-            serde_json::to_string(&event)?
+            serde_json::to_string(&event)?,
+            event.observed_at_ms
         ],
     )
     .map(|affected| affected == 1)
@@ -364,7 +394,8 @@ pub(crate) fn store_terminal(
     insert(db, &event)?;
     let id = event.id.to_string();
     let new_source = db.execute(
-        "INSERT INTO codex_terminal_sources (event_id, source) VALUES (?1, ?2)
+        "INSERT INTO codex_terminal_sources (event_id, source)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM events WHERE id = ?1)
          ON CONFLICT(event_id, source) DO NOTHING",
         params![id, source],
     )? == 1;
@@ -425,6 +456,9 @@ pub(crate) fn queue_confirmed_turns(home: &Home) -> Result<()> {
         return Ok(());
     }
     let mut db = writable(home)?;
+    if let Err(error) = crate::trace_retention::maintain(&mut db) {
+        eprintln!("AINotify trace: local retention will retry: {error}");
+    }
     if Policy::load(home)
         .and_then(|policy| {
             if codex_passive::tick(&mut db, &policy).is_err() {
@@ -505,10 +539,17 @@ pub fn recent(home: &Home, session: Option<&str>, limit: u32) -> Result<Vec<Trac
     Ok(result)
 }
 
-pub fn note_capture_error(home: &Home) {
+pub fn note_capture_error(home: &Home, error: &anyhow::Error) {
+    let reason = if let Some(rusqlite::Error::SqliteFailure(code, _)) =
+        error.downcast_ref::<rusqlite::Error>()
+    {
+        format!("sqlite {}", code.extended_code)
+    } else {
+        "capture failed".into()
+    };
     let _ = atomic_write(
         &home.0.join("trace-v1").join("capture-error.txt"),
-        queue::now().to_string().as_bytes(),
+        format!("{}\n{reason}", queue::now()).as_bytes(),
     );
 }
 
