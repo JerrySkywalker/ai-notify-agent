@@ -1,6 +1,6 @@
 {
   "name": "ainotify-desktop",
-  "version": "0.4.1-dev.13",
+  "version": "0.4.1-dev.14",
   "private": true,
   "type": "module",
   "scripts": {
