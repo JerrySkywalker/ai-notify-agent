@@ -168,7 +168,12 @@ pub(crate) fn capture_with_identity(
     let (id, occurred_at_ms) =
         identity.unwrap_or_else(|| (codex_key.unwrap_or_else(Uuid::new_v4), now()));
     let silent = if let Some(frontend) = &frontend {
-        crate::capture_policy::Policy::load(home)?.silent_completion(frontend.id())
+        let client = if matches!(tool, Tool::GrokBuild) {
+            crate::grok::policy_client_id(frontend.id())
+        } else {
+            frontend.id()
+        };
+        crate::capture_policy::Policy::load(home)?.silent_completion(client)
     } else {
         false
     };

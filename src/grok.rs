@@ -18,6 +18,15 @@ use crate::{
 
 pub(crate) const CLIENT_ID: &str = "grok-terminal";
 pub(crate) const TRACE_SOURCE: &str = "grok-native-hook";
+const DEFAULT_FRONTEND_ID: &str = "grok-build-terminal";
+
+pub(crate) fn policy_client_id(frontend_id: &str) -> &str {
+    if frontend_id == DEFAULT_FRONTEND_ID {
+        CLIENT_ID
+    } else {
+        frontend_id
+    }
+}
 
 pub(crate) struct GrokHook {
     pub native: &'static str,
@@ -121,10 +130,10 @@ pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Res
         return Ok(());
     }
     let frontend = match frontend {
-        Some(frontend) if frontend.id() != "grok-build-terminal" => frontend,
-        _ => Frontend::new(CLIENT_ID.into(), "Grok Build Terminal".into())?,
+        Some(frontend) => frontend,
+        None => Frontend::new(DEFAULT_FRONTEND_ID.into(), "Grok Build Terminal".into())?,
     };
-    let decision = if frontend.id() == CLIENT_ID {
+    let decision = if policy_client_id(frontend.id()) == CLIENT_ID {
         Some(Policy::load(home)?.decision(CLIENT_ID, Source::Hook, hook.action))
     } else {
         None
@@ -189,4 +198,56 @@ pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Res
         let db = trace::writable(home)?;
         trace::insert(&db, &event).map(|_| ())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, capture_policy};
+
+    #[test]
+    fn original_grok_identity_uses_the_configured_delivery_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home(temp.path().to_owned());
+        Config::new(
+            "PC",
+            "http://127.0.0.1:8787",
+            "fixture-local-writer-token",
+            false,
+        )
+        .unwrap()
+        .save(&home)
+        .unwrap();
+        let edit = serde_json::from_value(json!({
+            "revision": 0,
+            "rules": [{
+                "key": {"client": CLIENT_ID, "source": "hook", "action": "turn.completed"},
+                "decision": {"capture": true, "notify": false, "silent": true}
+            }]
+        }))
+        .unwrap();
+        capture_policy::apply(&home, edit).unwrap();
+
+        let custom = Frontend::new(DEFAULT_FRONTEND_ID.into(), "My Grok terminal".into()).unwrap();
+        for (turn, frontend) in [("default", None), ("custom", Some(custom))] {
+            let payload = json!({
+                "hookEventName": "stop", "reason": "end_turn", "sessionId": "session", "promptId": turn
+            });
+            capture(&home, frontend, payload.to_string().as_bytes()).unwrap();
+        }
+
+        let records = queue::activity(&home).unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert!(record.silent);
+            let frontend = record.frontend.unwrap();
+            assert_eq!(frontend.id(), DEFAULT_FRONTEND_ID);
+            let expected = if record.turn_id.as_deref() == Some("custom") {
+                "My Grok terminal"
+            } else {
+                "Grok Build Terminal"
+            };
+            assert_eq!(serde_json::to_value(frontend).unwrap()["label"], expected);
+        }
+    }
 }

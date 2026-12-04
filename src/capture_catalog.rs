@@ -59,7 +59,7 @@ pub const CLIENTS: &[Client] = &[
         name: "Cursor-compatible CLI",
     },
     Client {
-        id: "grok-terminal",
+        id: crate::grok::CLIENT_ID,
         name: "Grok Build Terminal",
     },
     Client {
