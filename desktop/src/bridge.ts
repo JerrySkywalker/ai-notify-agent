@@ -130,7 +130,7 @@ export const bridge = {
   traceDetailPreferences: (preferences?: TraceDetailPreferences): Promise<TraceDetailPreferences> =>
     invoke('trace_detail_preferences', { preferences: preferences ?? null }),
   traceClearDetails: (): Promise<number> => invoke('trace_clear_details'),
-  traceTurnAnchor: (scope: TraceScope, turn: string, deliveryId: string): Promise<number | null> =>
+  traceTurnAnchor: (scope: TraceScope, turn: string | null, deliveryId: string): Promise<number | null> =>
     invoke('trace_turn_anchor', { scope, turn, deliveryId }),
   openTrace: async (): Promise<void> => {
     if (native) return invoke('open_trace')

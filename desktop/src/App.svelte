@@ -269,12 +269,12 @@
   }
 
   async function showDeliveryTrace(event: Delivery) {
-    if (!event.session_id || !event.turn_id) return
+    if (!event.session_id) return
     locatingTrace = true
     detailTraceError = ''
     try {
       const scope = { client_id: event.frontend?.id ?? event.tool, session_id: event.session_id }
-      const end = await bridge.traceTurnAnchor(scope, event.turn_id, event.id)
+      const end = await bridge.traceTurnAnchor(scope, event.turn_id ?? null, event.id)
       if (selectedEvent?.id !== event.id || !dialog?.open) return
       if (end == null) {
         detailTraceError = chinese ? '还没有这轮执行的本机轨迹。' : 'No local trace is available for this turn.'
@@ -500,7 +500,7 @@
         </div></li>
       </ol>
       <dl><dt>{t.deliveryId}</dt><dd><code>{detail.id}</code></dd></dl>
-      {#if detail.session_id && detail.turn_id}
+      {#if detail.session_id && (detail.turn_id || detail.tool === 'copilot-cli')}
         <button class="secondary" type="button" disabled={locatingTrace} onclick={() => showDeliveryTrace(detail)}>{chinese ? '查看会话轨迹' : 'View session trace'}</button>
       {/if}
       {#if detailTraceError}<p class="feedback error" role="alert">{detailTraceError}</p>{/if}

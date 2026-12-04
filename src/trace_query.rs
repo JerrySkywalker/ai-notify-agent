@@ -165,7 +165,7 @@ pub fn sessions(home: &Home, scope: &Scope, search: &str) -> Result<Sessions> {
 pub fn turn_anchor(
     home: &Home,
     scope: &Scope,
-    turn: &str,
+    turn: Option<&str>,
     delivery_id: Option<&str>,
 ) -> Result<Option<i64>> {
     let Some(db) = connection(home)? else {
@@ -181,31 +181,41 @@ pub fn turn_anchor(
             |row| row.get(0),
         )
         .optional()?;
-    if at.is_some() || scope.client_id != Tool::AgyCli.key() {
+    if at.is_some() {
         return Ok(at);
     }
+    let tool = match scope.client_id.as_str() {
+        client if client == Tool::AgyCli.key() && turn.is_some() => Tool::AgyCli,
+        client if client == Tool::CopilotCli.key() && turn.is_none() => Tool::CopilotCli,
+        _ => return Ok(None),
+    };
     let Some(id) = delivery_id.and_then(|value| Uuid::parse_str(value).ok()) else {
         return Ok(None);
     };
     let Some(delivery) = queue::activity(home)?.into_iter().find(|record| {
         record.id == id
-            && record.tool == Tool::AgyCli.key()
+            && record.tool == tool.key()
             && record
                 .frontend
                 .as_ref()
                 .map_or(record.tool.as_str(), crate::hooks::Frontend::id)
                 == scope.client_id
             && record.session_id.as_deref() == Some(scope.session_id.as_str())
-            && record.turn_id.as_deref() == Some(turn)
+            && record.turn_id.as_deref() == turn
     }) else {
         return Ok(None);
     };
-    agy_delivery_anchor(&db, scope, delivery.occurred_at_ms)
+    hook_delivery_anchor(&db, scope, tool, delivery.occurred_at_ms)
 }
 
-fn agy_delivery_anchor(db: &Connection, scope: &Scope, stop_at: i64) -> Result<Option<i64>> {
-    // Antigravity emits Stop inside a native prompt's input-to-result interval.
-    // Hook and observer assign independent IDs, so use a unique complete interval from one source.
+fn hook_delivery_anchor(
+    db: &Connection,
+    scope: &Scope,
+    tool: Tool,
+    stop_at: i64,
+) -> Result<Option<i64>> {
+    // These runtimes emit the native Stop during the prompt's input-to-result interval.
+    // Require one complete interval from a supported observer in the same session.
     let mut statement = db.prepare(
         "SELECT
             min(CASE WHEN kind = 'turn.input' THEN seen_at END) AS started_at,
@@ -215,8 +225,9 @@ fn agy_delivery_anchor(db: &Connection, scope: &Scope, stop_at: i64) -> Result<O
             count(CASE WHEN kind = 'turn.completed' THEN 1 END) AS completions
          FROM events
          WHERE client_id = ?1 AND session_id = ?2
-           AND json_extract(payload, '$.tool') = 'agy-cli'
-           AND json_extract(payload, '$.source') IN ('agy-stream-json', 'acp-v1')
+           AND json_extract(payload, '$.tool') = ?4
+           AND (json_extract(payload, '$.source') = 'acp-v1'
+                OR (?4 = 'agy-cli' AND json_extract(payload, '$.source') = 'agy-stream-json'))
            AND json_extract(payload, '$.turn_id') IS NOT NULL
            AND kind IN ('turn.input', 'turn.completed', 'turn.failed', 'turn.cancelled',
                         'turn.refused', 'turn.limited')
@@ -224,7 +235,12 @@ fn agy_delivery_anchor(db: &Connection, scope: &Scope, stop_at: i64) -> Result<O
          HAVING started_at <= ?3 AND ended_at >= ?3
          LIMIT 2",
     )?;
-    let mut rows = statement.query(params![scope.client_id, scope.session_id, stop_at])?;
+    let mut rows = statement.query(params![
+        scope.client_id,
+        scope.session_id,
+        stop_at,
+        tool.key()
+    ])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -601,7 +617,7 @@ mod tests {
             id
         };
         let anchor =
-            |delivery: &str| turn_anchor(&home, &scope, "hook-turn", Some(delivery)).unwrap();
+            |delivery: &str| turn_anchor(&home, &scope, Some("hook-turn"), Some(delivery)).unwrap();
         let session = scope.session_id.as_str();
         event(session, "agy-stream-json", "first", "turn.input", 100);
         event(session, "agy-stream-json", "first", "turn.completed", 300);
@@ -620,7 +636,7 @@ mod tests {
         assert_eq!(anchor(&register_delivery(790)), None);
         assert_eq!(anchor(&Uuid::new_v4().to_string()), None);
         assert_eq!(
-            turn_anchor(&home, &scope, "foreign-turn", Some(&headless)).unwrap(),
+            turn_anchor(&home, &scope, Some("foreign-turn"), Some(&headless)).unwrap(),
             None
         );
         assert_eq!(
@@ -630,7 +646,7 @@ mod tests {
                     client_id: "agy-cli".into(),
                     session_id: "another-session".into(),
                 },
-                "hook-turn",
+                Some("hook-turn"),
                 Some(&headless),
             )
             .unwrap(),
@@ -645,6 +661,61 @@ mod tests {
         // A native ID match stays authoritative.
         event(session, "acp-v1", "hook-turn", "turn.completed", 900);
         assert_eq!(anchor(&headless), Some(900));
+    }
+
+    #[test]
+    fn copilot_accepts_only_a_verified_delivery_inside_an_acp_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        trace::prepare(&home).unwrap();
+        let db = trace::writable(&home).unwrap();
+        let scope = Scope {
+            client_id: "copilot-cli".into(),
+            session_id: "session".into(),
+        };
+        let record = |turn: &str, at: i64, kind: &str, source: &str| {
+            let id = Uuid::new_v4().to_string();
+            let payload = json!({
+                "schema_version": 1, "id": id, "tool": scope.client_id,
+                "kind": kind, "source": source, "native_event": "fixture", "observed_at_ms": at,
+                "session_id": scope.session_id, "turn_id": turn,
+            });
+            db.execute(
+                "INSERT INTO events (id, session_id, payload) VALUES (?1, ?2, ?3)",
+                params![id, scope.session_id, payload.to_string()],
+            )
+            .unwrap();
+        };
+        let receipt = |session: &str, at: i64| {
+            let id = Uuid::new_v4().to_string();
+            crate::config::write_json(
+                &home.0.join("activity").join(format!("{at:016}-{id}.json")),
+                &json!({
+                    "id": id, "tool": scope.client_id, "session_id": session,
+                    "occurred_at_ms": at, "state": "acknowledged", "acknowledged_at_ms": 1000,
+                }),
+            )
+            .unwrap();
+            id
+        };
+        record("first", 100, "turn.input", "acp-v1");
+        record("first", 200, "turn.completed", "acp-v1");
+        record("second", 300, "turn.input", "acp-v1");
+        record("second", 400, "turn.completed", "acp-v1");
+        record("foreign-protocol", 500, "turn.input", "agy-stream-json");
+        record("foreign-protocol", 600, "turn.completed", "agy-stream-json");
+        let first = receipt("session", 180);
+        let second = receipt("session", 370);
+        let anchor = |id: &str| turn_anchor(&home, &scope, None, Some(id)).unwrap();
+        assert_eq!(anchor(&first), Some(200));
+        assert_eq!(anchor(&second), Some(400));
+        assert_eq!(anchor(&receipt("session", 260)), None);
+        assert_eq!(anchor(&receipt("session", 540)), None);
+        assert_eq!(anchor(&receipt("another-session", 180)), None);
+        record("overlap", 160, "turn.input", "acp-v1");
+        record("overlap", 190, "turn.cancelled", "acp-v1");
+        assert_eq!(anchor(&first), None);
+        assert_eq!(anchor(&second), Some(400));
     }
 
     #[test]
@@ -730,11 +801,11 @@ mod tests {
         };
         let first = window(&home, &query).unwrap();
         assert_eq!(
-            turn_anchor(&home, &query.scope, "one", None).unwrap(),
+            turn_anchor(&home, &query.scope, Some("one"), None).unwrap(),
             Some(3_600_000)
         );
         assert_eq!(
-            turn_anchor(&home, &query.scope, "different", None).unwrap(),
+            turn_anchor(&home, &query.scope, Some("different"), None).unwrap(),
             None
         );
         assert_eq!(first.end, 3_600_000);

@@ -195,13 +195,13 @@ pub async fn trace_window(
 pub async fn trace_turn_anchor(
     collector: State<'_, Collector>,
     scope: trace_query::Scope,
-    turn: String,
+    turn: Option<String>,
     delivery_id: Option<String>,
 ) -> Reply<Option<i64>> {
     let home = collector.home.clone();
     reply(
         tauri::async_runtime::spawn_blocking(move || {
-            trace_query::turn_anchor(&home, &scope, &turn, delivery_id.as_deref())
+            trace_query::turn_anchor(&home, &scope, turn.as_deref(), delivery_id.as_deref())
         })
         .await
         .map_err(|error| error.to_string())?,
