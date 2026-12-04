@@ -9,6 +9,7 @@ use crate::{
     capture_catalog::{Key, Source},
     capture_policy::Policy,
     codex_lifecycle::CodexFrontend,
+    codex_rollout,
     hooks::Frontend,
     queue,
     trace::{self, TerminalObservation, TerminalSource, TraceEvent, field},
@@ -142,8 +143,7 @@ pub(super) fn collect(
         session,
         since,
     };
-    let mut stamp =
-        db.prepare_cached("SELECT CAST(round(unixepoch(?1, 'subsec') * 1000) AS INTEGER)")?;
+    let mut stamp = db.prepare_cached(codex_rollout::TIMESTAMP_SQL)?;
     let mut offset = batch.first_byte;
     let mut details = Vec::new();
     for bytes in batch.bytes.split_inclusive(|byte| *byte == b'\n') {

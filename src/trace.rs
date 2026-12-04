@@ -1127,10 +1127,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(expired, 2, "both candidates were inspected before downtime");
+        let terminal_at_ms = queue::now() - 300_000;
+        let terminal_timestamp: String = db
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1 / 1000.0, 'unixepoch')",
+                [terminal_at_ms],
+                |row| row.get(0),
+            )
+            .unwrap();
         drop(db);
         std::fs::write(
             &rollout,
-            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"confirmed-before-restart\"}}\n",
+            serde_json::json!({
+                "timestamp": terminal_timestamp,
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "confirmed-before-restart"}
+            })
+            .to_string()
+                + "\n",
         )
         .unwrap();
 
@@ -1139,9 +1153,18 @@ mod tests {
         let confirmed: Vec<_> = events
             .iter()
             .filter(|row| row.kind == "turn.completed")
-            .map(|row| row.turn_id.as_deref().unwrap())
             .collect();
-        assert_eq!(confirmed, ["confirmed-before-restart"]);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(
+            confirmed[0].turn_id.as_deref(),
+            Some("confirmed-before-restart")
+        );
+        assert_eq!(confirmed[0].observed_at_ms, terminal_at_ms);
+        assert!(
+            confirmed[0]
+                .collected_at_ms
+                .is_some_and(|at| at > terminal_at_ms)
+        );
         let remaining: i64 = writable(&home)
             .unwrap()
             .query_row("SELECT count(*) FROM codex_rollout_candidates", [], |row| {

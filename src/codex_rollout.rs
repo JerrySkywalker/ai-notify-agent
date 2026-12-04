@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use crate::{
@@ -21,6 +22,8 @@ use crate::{
 const TAIL_BYTES: u64 = 512 * 1024;
 const SESSION_HEADER_BYTES: u64 = 64 * 1024;
 const CANDIDATE_TTL_MS: i64 = 120_000;
+pub(crate) const TIMESTAMP_SQL: &str =
+    "SELECT CAST(round(unixepoch(?1, 'subsec') * 1000) AS INTEGER)";
 
 pub(crate) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -234,6 +237,8 @@ struct RolloutLine<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     #[serde(borrow)]
+    timestamp: Option<&'a RawValue>,
+    #[serde(borrow)]
     payload: RolloutPayload<'a>,
 }
 
@@ -245,12 +250,19 @@ struct RolloutPayload<'a> {
     error: Option<serde::de::IgnoredAny>,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct RolloutTerminal {
+    native: &'static str,
+    status: &'static str,
+    timestamp: Option<String>,
+}
+
 fn read_terminal(
     root: &Path,
     path: &Path,
     session: &str,
     turn: &str,
-) -> Result<Option<(&'static str, &'static str)>> {
+) -> Result<Option<RolloutTerminal>> {
     let Some(mut file) = scoped_file(root, path, session)? else {
         return Ok(None);
     };
@@ -280,29 +292,24 @@ fn read_terminal(
         if line.kind != "event_msg" || line.payload.turn_id != Some(turn) {
             continue;
         }
-        match line.payload.kind {
-            "task_complete" | "turn_complete" => {
-                return Ok(Some((
-                    "task_complete",
-                    if line.payload.error.is_some() {
-                        "failed"
-                    } else {
-                        "completed"
-                    },
-                )));
-            }
-            "turn_aborted" => {
-                return Ok(Some((
-                    "turn_aborted",
-                    if line.payload.error.is_some() {
-                        "failed"
-                    } else {
-                        "interrupted"
-                    },
-                )));
-            }
-            _ => {}
-        }
+        let (native, success_status) = match line.payload.kind {
+            "task_complete" | "turn_complete" => ("task_complete", "completed"),
+            "turn_aborted" => ("turn_aborted", "interrupted"),
+            _ => continue,
+        };
+        let status = if line.payload.error.is_some() {
+            "failed"
+        } else {
+            success_status
+        };
+        let timestamp = line
+            .timestamp
+            .and_then(|value| serde_json::from_str(value.get()).ok());
+        return Ok(Some(RolloutTerminal {
+            native,
+            status,
+            timestamp,
+        }));
     }
     Ok(None)
 }
@@ -371,7 +378,7 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
         } else {
             None
         };
-        let Some((native, status)) = terminal else {
+        let Some(terminal) = terminal else {
             if allowed && candidate.expires_at_ms > now {
                 db.execute(
                     "UPDATE codex_rollout_candidates SET checked_at_ms = ?4
@@ -393,6 +400,11 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
         };
         let transaction = db.transaction()?;
         if root(&transaction, &candidate.frontend_id)?.as_ref() == Some(&candidate.root) {
+            let source_at_ms = if let Some(timestamp) = terminal.timestamp {
+                transaction.query_row(TIMESTAMP_SQL, [timestamp], |row| row.get(0))?
+            } else {
+                None
+            };
             trace::store_terminal(
                 &transaction,
                 policy,
@@ -400,10 +412,10 @@ pub(crate) fn resolve(db: &mut Connection, policy: &Policy) -> Result<()> {
                     frontend,
                     session: &candidate.session,
                     turn_id: &candidate.turn,
-                    status,
+                    status: terminal.status,
                     source: TerminalSource::Rollout,
-                    native,
-                    source_at_ms: None,
+                    native: terminal.native,
+                    source_at_ms,
                 },
             )?;
         }
@@ -435,7 +447,11 @@ mod tests {
         )).unwrap();
         assert_eq!(
             read_terminal(&root.canonicalize().unwrap(), &path, session, "one").unwrap(),
-            Some(("task_complete", "failed"))
+            Some(RolloutTerminal {
+                native: "task_complete",
+                status: "failed",
+                timestamp: None,
+            })
         );
         let outside = temp.path().join(format!("rollout-fixture-{session}.jsonl"));
         fs::copy(&path, &outside).unwrap();
