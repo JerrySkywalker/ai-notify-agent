@@ -24,6 +24,11 @@ export type Snapshot = {
   capture_error: boolean
 }
 export type HookStatus = { tool: string; path: string | null; installed: boolean | null; error: string | null }
+export type ModelMetric =
+  | { kind: 'token_usage'; scope: 'latest_model_report' | 'model_step' | 'turn'; input_tokens?: number; output_tokens?: number;
+      cached_input_tokens?: number; cache_write_input_tokens?: number; reasoning_output_tokens?: number; total_tokens?: number }
+  | { kind: 'first_token'; scope: 'model_step' | 'turn'; elapsed_ms: number }
+  | { kind: 'context_window'; used_tokens: number; capacity_tokens: number }
 export type TraceEvent = {
   id: string
   tool: string
@@ -45,6 +50,7 @@ export type TraceEvent = {
   started_at: number | null
   confirmation_sources: string[]
   supports_local_details?: boolean
+  model_metric?: ModelMetric
 }
 export type TraceScope = { client_id: string; session_id: string }
 export type TraceClient = { id: string; label: string }

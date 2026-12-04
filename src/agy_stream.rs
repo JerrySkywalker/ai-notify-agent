@@ -215,6 +215,7 @@ impl Observer {
                 agent_id: None,
                 agent_type: None,
                 status: activity.status.map(str::to_owned),
+                model_metric: None,
             },
         )?;
         Ok(())

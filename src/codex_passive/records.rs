@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, Statement};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
@@ -12,6 +13,7 @@ use crate::{
     queue,
     trace::{self, TerminalObservation, TerminalSource, TraceEvent, field},
     trace_details::{Entry, Preview},
+    trace_metrics::{MetricScope, ModelMetric},
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -93,6 +95,9 @@ struct Payload<'a> {
     call_id: Option<String>,
     item: Option<Item>,
     error: Option<serde::de::IgnoredAny>,
+    info: Option<Value>,
+    duration_ms: Option<u64>,
+    time_to_first_token_ms: Option<u64>,
     #[serde(borrow)]
     message: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -159,6 +164,7 @@ struct Marker<'a> {
     related_id: Option<&'a str>,
     tool: Option<String>,
     model: Option<String>,
+    model_metric: Option<ModelMetric>,
 }
 
 fn observe(
@@ -218,6 +224,37 @@ fn observe(
                         source_at_ms: Some(at),
                     },
                 )?;
+                if let Some(elapsed_ms) = payload.time_to_first_token_ms
+                    && payload
+                        .duration_ms
+                        .is_none_or(|duration| elapsed_ms <= duration)
+                    && context
+                        .policy
+                        .decision(
+                            context.frontend.id(),
+                            Source::Rollout,
+                            "model.first_token_observed",
+                        )
+                        .capture
+                {
+                    store(
+                        context,
+                        at,
+                        0,
+                        Marker {
+                            kind: "model.first_token_observed",
+                            native,
+                            turn: Some(turn),
+                            related_id: None,
+                            tool: None,
+                            model: None,
+                            model_metric: Some(ModelMetric::FirstToken {
+                                scope: MetricScope::Turn,
+                                elapsed_ms,
+                            }),
+                        },
+                    )?;
+                }
             }
         }
         return Ok(None);
@@ -231,6 +268,7 @@ fn observe(
     let call_id = field(payload.call_id, 512);
     let item = payload.item;
     let item_id = field(item.as_ref().and_then(|item| item.id.clone()), 512);
+    let mut model_metric = None;
     let (kind, related_id, marker_key) = match (event.as_str(), native) {
         ("session_meta", _) => ("session.discovered", None, 0),
         ("event_msg", "task_started" | "turn_started") if event_turn.is_some() => {
@@ -254,6 +292,13 @@ fn observe(
         }
         ("turn_context", _) if model.is_some() && event_turn.is_some() => {
             ("model.configured", model.as_deref(), 0)
+        }
+        ("event_msg", "token_count") if turn.is_some() => {
+            let Some(usage) = payload.info.as_ref().and_then(ModelMetric::codex_usage) else {
+                return Ok(None);
+            };
+            model_metric = Some(usage);
+            ("model.usage_reported", None, ordinal.unwrap_or(offset))
         }
         ("response_item", "function_call" | "custom_tool_call") if call_id.is_some() => {
             ("tool.call_observed", call_id.as_deref(), 0)
@@ -282,6 +327,7 @@ fn observe(
         } else {
             None
         },
+        model_metric,
     };
     let id = store(context, at, marker_key, marker)?;
     if !decision.details {
@@ -348,6 +394,7 @@ fn store(context: &Context<'_>, at: i64, key: u64, marker: Marker<'_>) -> Result
             agent_id: None,
             agent_type: None,
             status: None,
+            model_metric: marker.model_metric,
         },
     )?;
     Ok(inserted.then_some(id))

@@ -16,6 +16,7 @@ pub mod opencode_stream;
 pub mod queue;
 pub mod trace;
 pub mod trace_details;
+pub mod trace_metrics;
 pub mod trace_query;
 mod trace_retention;
 

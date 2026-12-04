@@ -276,6 +276,7 @@ pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Res
                 agent_id: None,
                 agent_type: None,
                 status: Some("completed".to_owned()),
+                model_metric: None,
             },
             None,
             None,

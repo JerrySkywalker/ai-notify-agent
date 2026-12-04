@@ -420,6 +420,24 @@ pub fn catalog() -> Vec<Capability> {
                 ("会话记录提供模型名", "Session event provides a model name"),
             ),
             (
+                "model.usage_reported",
+                "token_count · last_token_usage",
+                ("报告 Token 用量", "Token usage reported"),
+                (
+                    "最近一次模型用量报告，关联当前轮次",
+                    "Latest model usage report linked to the active turn",
+                ),
+            ),
+            (
+                "model.first_token_observed",
+                "task_complete / turn_complete · time_to_first_token_ms",
+                ("报告首 Token 耗时", "First-token time reported"),
+                (
+                    "使用轮次终态明确提供的耗时",
+                    "Uses the elapsed time reported on the turn result",
+                ),
+            ),
+            (
                 "tool.call_observed",
                 "function_call / custom_tool_call",
                 ("观察到工具调用", "Tool call observed"),
@@ -536,7 +554,35 @@ pub fn catalog() -> Vec<Capability> {
             },
             if desktop { NativeLocal } else { LocalReplay },
         ));
+        result.push(row(
+            client,
+            OpencodeStream,
+            "model.usage_reported",
+            if desktop {
+                "session.step.ended · tokens"
+            } else {
+                "message.part.updated · step-finish.tokens"
+            },
+            ("报告 Token 用量", "Token usage reported"),
+            (
+                "保留模型步骤原始计数",
+                "Preserves the reported counts for one model step",
+            ),
+            NativeLocal,
+        ));
         if desktop {
+            result.push(row(
+                client,
+                OpencodeStream,
+                "model.first_token_observed",
+                "session.step.started + session.step.first-token",
+                ("报告首 Token 耗时", "First-token time reported"),
+                (
+                    "按同一助手消息匹配步骤开始和首 Token",
+                    "Matches step start and first token to the same assistant message",
+                ),
+                NativeLocal,
+            ));
             result.push(row(
                 client,
                 OpencodeStream,
@@ -912,6 +958,16 @@ pub fn catalog() -> Vec<Capability> {
                 (
                     "记录首个输出信号。启用正文时，轮次结束后可查看文本预览",
                     "Records the first output signal. With content enabled, a text preview becomes available when the turn ends",
+                ),
+                NativeLocal,
+            ),
+            (
+                "model.context_reported",
+                "session/update · usage_update",
+                ("报告上下文窗口", "Context window reported"),
+                (
+                    "使用宿主报告的已用和容量值",
+                    "Uses reported context-window occupancy and capacity",
                 ),
                 NativeLocal,
             ),

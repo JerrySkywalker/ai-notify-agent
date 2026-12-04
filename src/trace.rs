@@ -87,6 +87,8 @@ pub struct TraceEvent {
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_metric: Option<crate::trace_metrics::ModelMetric>,
 }
 
 pub(crate) fn store_path(home: &Home) -> PathBuf {
@@ -254,6 +256,7 @@ pub fn capture_codex(
         agent_id: field(hook.agent_id, 512),
         agent_type: field(hook.agent_type, 128),
         status: field(hook.status.or(hook.source).or(hook.trigger), 64),
+        model_metric: None,
     };
     let inserted = retry_hook_write(deadline, || {
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -430,6 +433,7 @@ pub(crate) fn store_terminal(
         agent_id: None,
         agent_type: None,
         status: Some(status.to_owned()),
+        model_metric: None,
     };
     insert(db, &event)?;
     let id = event.id.to_string();

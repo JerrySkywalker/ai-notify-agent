@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { bridge, type TraceClient, type TraceDetail, type TraceEvent, type TraceSession, type TraceWindow } from './bridge'
+  import { bridge, type ModelMetric, type TraceClient, type TraceDetail, type TraceEvent, type TraceSession, type TraceWindow } from './bridge'
   import { readTraceView, saveTraceView, viewKey, type TraceView } from './trace-view'
 
   let { chinese, detached = false }: { chinese: boolean; detached?: boolean } = $props()
@@ -50,6 +50,9 @@
     'model.responded': ['模型请求结束', 'Model request ended'],
     'model.configured': ['轮次模型配置', 'Turn model configured'],
     'model.output_observed': ['观察到回复输出', 'Reply output observed'],
+    'model.usage_reported': ['报告 Token 用量', 'Token usage reported'],
+    'model.first_token_observed': ['报告首 Token 耗时', 'First-token time reported'],
+    'model.context_reported': ['报告上下文窗口', 'Context window reported'],
     'tool.started': ['工具开始', 'Tool started'],
     'tool.completed': ['工具完成', 'Tool completed'],
     'tool.failed': ['工具失败', 'Tool failed'],
@@ -64,6 +67,39 @@
     'subagent.completed': ['子代理结束', 'Subagent ended']
   }
   const eventLabel = (event: TraceEvent) => labels[event.kind]?.[chinese ? 0 : 1] ?? event.kind
+  const number = (value: number) => value.toLocaleString(chinese ? 'zh-CN' : 'en-GB')
+  const formatMs = (ms: number) => ms < 1000 ? `${number(ms)} ms` : `${(ms / 1000).toFixed(2)} s`
+  const metricScope = (metric: ModelMetric) => {
+    if (metric.kind === 'context_window') return chinese ? '会话上下文' : 'Session context'
+    if (metric.scope === 'model_step') return chinese ? '模型步骤' : 'Model step'
+    if (metric.scope === 'turn') return chinese ? '轮次' : 'Turn'
+    return chinese ? '最近一次模型用量报告' : 'Latest model usage report'
+  }
+
+  function metricEntries(metric: ModelMetric, source: string | null): [string, string][] {
+    if (metric.kind === 'first_token') return [[chinese ? '首 Token' : 'First token', formatMs(metric.elapsed_ms)]]
+    if (metric.kind === 'context_window') return [
+      [chinese ? '上下文已用' : 'Context used', number(metric.used_tokens)],
+      [chinese ? '上下文容量' : 'Context capacity', number(metric.capacity_tokens)],
+    ]
+    const openCode = source === 'opencode-sse-v1' || source === 'opencode-sse-v2'
+    const inputLabel = openCode ? (chinese ? '未缓存输入' : 'Uncached input') : (chinese ? '输入' : 'Input')
+    const counts: [string, number | undefined][] = [
+      [inputLabel, metric.input_tokens],
+      [chinese ? '输出' : 'Output', metric.output_tokens],
+      [chinese ? '缓存读取' : 'Cache read', metric.cached_input_tokens],
+      [chinese ? '缓存写入' : 'Cache write', metric.cache_write_input_tokens],
+      [chinese ? '推理输出' : 'Reasoning output', metric.reasoning_output_tokens],
+      [chinese ? '报告总量' : 'Reported total', metric.total_tokens],
+    ]
+    return counts.flatMap(([label, count]) => count === undefined ? [] : [[label, number(count)]])
+  }
+
+  function metricSummary(metric: ModelMetric | undefined, source: string | null) {
+    if (!metric) return ''
+    if (metric.kind === 'context_window') return `${number(metric.used_tokens)} / ${number(metric.capacity_tokens)}`
+    return metricEntries(metric, source).slice(0, 2).map(([label, value]) => `${label} ${value}`).join(' · ')
+  }
 
   function useView(next: TraceView) {
     view.scope.client_id = next.scope.client_id
@@ -293,7 +329,7 @@
         {#each visible as event (event.id)}
           <button type="button" class="trace-event" aria-pressed={selected === event.id} onclick={() => selected = event.id}>
             <time>{time(event.observed_at_ms)}</time>
-            <span><strong>{eventLabel(event)}</strong><small>{[event.native_event, event.model, event.tool_name, duration(event)].filter(Boolean).join(' · ')}</small></span>
+            <span><strong>{eventLabel(event)}</strong><small>{[event.native_event, event.model, event.tool_name, metricSummary(event.model_metric, event.source), duration(event)].filter(Boolean).join(' · ')}</small></span>
             {#if view.layout === 'time'}
               <span class="axis" aria-hidden="true">
                 {#if event.started_at != null}
@@ -320,6 +356,16 @@
     </div>
     <div id="trace-inspector-panel" hidden={!inspectorOpen}>
       {#if inspected}
+        {#if inspected.model_metric}
+          <section class="model-metric" aria-label={chinese ? '模型指标' : 'Model metrics'}>
+            <strong>{metricScope(inspected.model_metric)}</strong>
+            <dl>
+              {#each metricEntries(inspected.model_metric, inspected.source) as [label, value] (label)}
+                <dt>{label}</dt><dd>{value}</dd>
+              {/each}
+            </dl>
+          </section>
+        {/if}
         {#if detailId && localDetail?.id === detailId}
           <section class="local-detail">
             <strong>{chinese ? '本机正文' : 'Local content'}</strong>
@@ -385,6 +431,10 @@
   .inspector-bar { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: center; gap: 6px; }
   .inspector-bar small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   #trace-inspector-panel { max-height: clamp(70px, 23vh, 180px); overflow: auto; }
+  .model-metric { padding: 6px; border-bottom: 1px solid var(--border); }
+  .model-metric strong { display: block; }
+  .model-metric dl { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 6px; }
+  .model-metric dd { margin-inline-end: 9px; font-variant-numeric: tabular-nums; }
   .local-detail { padding: 6px; border-bottom: 1px solid var(--border); }
   .local-detail small { display: block; }
   .local-detail pre { margin: 5px 0 0; max-height: 5.5em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

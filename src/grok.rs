@@ -185,6 +185,7 @@ pub fn capture(home: &Home, frontend: Option<Frontend>, input: impl Read) -> Res
         call_id,
         agent_id: None,
         agent_type: None,
+        model_metric: None,
         status: match hook.action {
             "turn.completed" | "tool.completed" => Some("completed".to_owned()),
             "turn.failed" => Some("failed".to_owned()),

@@ -22,6 +22,7 @@ use crate::{
     opencode, queue,
     trace::{self, TraceEvent},
     trace_details::{self, Content, Entry, Preview},
+    trace_metrics::{MetricScope, ModelMetric},
 };
 
 const MAX_FRAME: usize = 256 * 1024;
@@ -98,6 +99,7 @@ struct Observation<'a> {
     distinct: bool,
     source: Option<&'static str>,
     detail: Option<Content<'a>>,
+    model_metric: Option<ModelMetric>,
 }
 
 impl<'a> Observation<'a> {
@@ -114,6 +116,7 @@ impl<'a> Observation<'a> {
             distinct: false,
             source: None,
             detail: None,
+            model_metric: None,
         }
     }
 }
@@ -172,6 +175,15 @@ fn v1<'a>(native: &str, props: &'a Value) -> Option<Observation<'a>> {
         }
         "message.part.updated" => {
             let part = props.get("part")?;
+            if part["type"] == "step-finish" {
+                let usage = ModelMetric::opencode_step(&part["tokens"])?;
+                let mut item =
+                    Observation::new("model.usage_reported", session, part["id"].as_str()?);
+                item.turn = Some(part["messageID"].as_str()?);
+                item.time = props.get("time").and_then(Value::as_i64);
+                item.model_metric = Some(usage);
+                return Some(item);
+            }
             if part.get("type")?.as_str()? != "tool" {
                 return None;
             }
@@ -201,6 +213,12 @@ fn v1<'a>(native: &str, props: &'a Value) -> Option<Observation<'a>> {
 #[derive(Default)]
 struct Execution {
     final_message: Option<String>,
+    step: Option<ModelStep>,
+}
+
+struct ModelStep {
+    message: String,
+    started_at: i64,
 }
 
 fn v2(
@@ -221,6 +239,7 @@ fn v2(
     let message = data["assistantMessageID"]
         .as_str()
         .filter(|id| id.len() <= 512);
+    let mut model_metric = None;
     let kind = match native {
         "session.created" => "session.started",
         "session.inbox.enqueued" if data["item"]["type"].as_str() == Some("user") => {
@@ -236,8 +255,39 @@ fn v2(
         "session.step.started" => {
             if let Some(execution) = active.get_mut(session) {
                 execution.final_message = None;
+                execution.step = message
+                    .zip(data["started"].as_i64().filter(|at| *at > 0))
+                    .map(|(message, started_at)| ModelStep {
+                        message: message.into(),
+                        started_at,
+                    });
             }
             "model.configured"
+        }
+        "session.step.first-token" => {
+            let Some(execution) = active.get_mut(session) else {
+                return Ok(());
+            };
+            let Some(step) = execution
+                .step
+                .as_ref()
+                .filter(|step| message == Some(step.message.as_str()))
+            else {
+                return Ok(());
+            };
+            let Some(elapsed_ms) = event["created"]
+                .as_i64()
+                .and_then(|at| at.checked_sub(step.started_at))
+                .and_then(|elapsed| u64::try_from(elapsed).ok())
+            else {
+                return Ok(());
+            };
+            execution.step = None;
+            model_metric = Some(ModelMetric::FirstToken {
+                scope: MetricScope::ModelStep,
+                elapsed_ms,
+            });
+            "model.first_token_observed"
         }
         "session.tool.input.started" => "tool.call_observed",
         "session.tool.called" => "tool.started",
@@ -246,11 +296,16 @@ fn v2(
         "session.text.ended" => "model.output_observed",
         "session.step.ended" => {
             if let Some(execution) = active.get_mut(session) {
+                execution.step = None;
                 execution.final_message = message
                     .filter(|_| data["finish"] == "stop")
                     .map(str::to_owned);
             }
-            return Ok(());
+            let Some(usage) = ModelMetric::opencode_step(&data["tokens"]) else {
+                return Ok(());
+            };
+            model_metric = Some(usage);
+            "model.usage_reported"
         }
         "session.execution.succeeded" => {
             let finished = active
@@ -278,6 +333,7 @@ fn v2(
     item.turn = message.or_else(|| data["inboxID"].as_str());
     item.time = event["created"].as_i64();
     item.model = data.pointer("/model/id").and_then(Value::as_str);
+    item.model_metric = model_metric;
     if native.starts_with("session.tool.") {
         item.call = data["id"].as_str();
         item.tool = data["name"].as_str();
@@ -403,6 +459,7 @@ fn record(
             "turn.cancelled" => Some("cancelled".to_owned()),
             _ => None,
         },
+        model_metric: item.model_metric,
     };
     if complete {
         return opencode::confirm(db, &event, policy.delivery(frontend.id(), decision), None);
@@ -708,6 +765,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outbox, 1);
+    }
+
+    #[test]
+    fn time_to_first_token_needs_a_matching_live_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = Home(directory.path().to_owned());
+        trace::prepare(&home).unwrap();
+        let mut db = trace::writable(&home).unwrap();
+        let frontend = Client::Desktop.frontend().unwrap();
+        let mut active = HashMap::new();
+        let mut ingest = |native: &str,
+                          id: &str,
+                          message: &str,
+                          created: i64,
+                          started: Option<i64>| {
+            v2(&home, &mut db, &frontend, &mut active, native, &json!({
+                "id": id, "created": created,
+                "data": { "sessionID": "shared", "assistantMessageID": message, "started": started },
+            })).unwrap();
+        };
+        ingest("session.step.first-token", "missing-start", "one", 36, None);
+        ingest("session.execution.started", "execution", "", 40, None);
+        ingest("session.step.started", "step", "one", 42, Some(41));
+        ingest("session.step.first-token", "wrong-message", "two", 49, None);
+        ingest("session.step.first-token", "wrong-order", "one", 39, None);
+        ingest("session.step.first-token", "matched", "one", 55, None);
+        ingest(
+            "session.step.first-token",
+            "same-step-repeated",
+            "one",
+            60,
+            None,
+        );
+        ingest("session.step.started", "step-no-time", "two", 70, None);
+        ingest(
+            "session.step.first-token",
+            "no-reported-start",
+            "two",
+            74,
+            None,
+        );
+        let rows = trace::recent(&home, None, 50).unwrap();
+        let metrics = rows
+            .iter()
+            .filter_map(|event| event.model_metric.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            metrics,
+            [&ModelMetric::FirstToken {
+                scope: MetricScope::ModelStep,
+                elapsed_ms: 14
+            }]
+        );
     }
 
     #[test]

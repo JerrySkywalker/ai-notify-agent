@@ -14,6 +14,7 @@ use crate::{
     opencode, queue,
     trace::{self, TraceEvent},
     trace_details::{self, Content, Entry, Preview},
+    trace_metrics::ModelMetric,
 };
 
 const SOURCE: &str = "acp-v1";
@@ -83,6 +84,7 @@ struct Activity<'a> {
     identity: Option<String>,
     local_turn: Option<&'a str>,
     detail: Option<Content<'a>>,
+    model_metric: Option<ModelMetric>,
 }
 
 impl<'a> Activity<'a> {
@@ -99,6 +101,7 @@ impl<'a> Activity<'a> {
             identity: None,
             local_turn: None,
             detail: None,
+            model_metric: None,
         }
     }
 }
@@ -357,6 +360,23 @@ impl State {
         };
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str();
+        if kind == Some("usage_update") {
+            if let Some((used_tokens, capacity_tokens)) =
+                update["used"].as_u64().zip(update["size"].as_u64())
+                && capacity_tokens > 0
+            {
+                let mut activity =
+                    Activity::new("model.context_reported", "session/update · usage_update");
+                activity.turn = state.running.as_ref().map(|turn| turn.id.as_str());
+                activity.model = state.model.as_deref();
+                activity.model_metric = Some(ModelMetric::ContextWindow {
+                    used_tokens,
+                    capacity_tokens,
+                });
+                sink.record(&session, activity)?;
+            }
+            return Ok(());
+        }
         if kind == Some("config_option_update") {
             if let Some(model) = model(update) {
                 let mut activity =
@@ -613,6 +633,7 @@ impl Sink<'_> {
             agent_id: activity.subagent,
             agent_type: None,
             status: activity.status.map(str::to_owned),
+            model_metric: activity.model_metric,
         };
         if activity.identity.is_some() {
             opencode::confirm(
