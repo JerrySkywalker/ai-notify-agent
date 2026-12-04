@@ -19,7 +19,11 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
+#[cfg(not(windows))]
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+#[cfg(windows)]
+mod autostart_windows;
 
 fn agent_binary() -> Result<PathBuf> {
     let name = if cfg!(windows) {
@@ -141,13 +145,20 @@ fn close_tray(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn autostart_status(app: AppHandle) -> Result<bool, String> {
-    app.autolaunch()
-        .is_enabled()
-        .map_err(|error| error.to_string())
+    #[cfg(windows)]
+    let launcher =
+        autostart_windows::launcher(&app.package_info().name).map_err(|error| error.to_string())?;
+    #[cfg(not(windows))]
+    let launcher = app.autolaunch();
+    launcher.is_enabled().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    let launcher =
+        autostart_windows::launcher(&app.package_info().name).map_err(|error| error.to_string())?;
+    #[cfg(not(windows))]
     let launcher = app.autolaunch();
     if enabled {
         launcher.enable().map_err(|error| error.to_string())?;
@@ -341,11 +352,13 @@ fn run() -> Result<()> {
         home: home.clone(),
         binary: agent_binary()?,
     };
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
-        ))
+    let builder = tauri::Builder::default();
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        MacosLauncher::LaunchAgent,
+        Some(vec!["--minimized"]),
+    ));
+    let app = builder
         .manage(collector)
         .manage(Navigation::default())
         .invoke_handler(tauri::generate_handler![
@@ -381,6 +394,12 @@ fn run() -> Result<()> {
             set_autostart
         ])
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Err(error) =
+                autostart_windows::repair_owned_registration(&app.package_info().name)
+            {
+                eprintln!("Could not repair the AINotify startup command: {error}");
+            }
             create_tray(app.handle(), home.clone())?;
             if show {
                 show_main(app.handle(), None)?;

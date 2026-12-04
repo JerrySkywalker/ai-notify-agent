@@ -41,12 +41,14 @@ version = "0.4.1-dev.17"
 dependencies = [
  "ai-notify-agent",
  "anyhow",
+ "auto-launch",
  "serde",
  "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "windows-sys 0.61.2",
+ "winreg 0.56.0",
 ]
 
 [[package]]
