@@ -14,6 +14,7 @@ use crate::{Home, codex_rollout, config, hooks::Frontend, queue};
 use super::{TraceEvent, insert, store_path};
 
 const SLOTS: usize = 2048;
+const SLOT_PROBES: usize = 16;
 const MAX_BYTES: usize = 16 * 1024;
 const BATCH_SIZE: usize = 256;
 const FRONTENDS: [&str; 2] = ["codex-cli", "codex-desktop"];
@@ -140,9 +141,12 @@ pub(super) fn publish(
     }
     let directory = directory(home);
     config::private_dir(&directory)?;
-    let first = (event.id.as_u128() % SLOTS as u128) as usize;
-    for offset in 0..8 {
-        let slot = (first + offset) % SLOTS;
+    let identity = event.id.as_u128();
+    let first = (identity % SLOTS as u128) as usize;
+    // An odd step visits distinct slots even after wrapping the power-of-two ring.
+    let step = (((identity >> 64) % SLOTS as u128) as usize) | 1;
+    for offset in 0..SLOT_PROBES {
+        let slot = (first + offset * step) % SLOTS;
         let record = directory.join(format!("{slot:04}.json"));
         let Some(_lease) = lease(&record.with_extension("lock"))? else {
             continue;
@@ -252,6 +256,38 @@ pub(super) fn drain(home: &Home, db: &mut Connection) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_neighbors_do_not_force_a_database_write() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = Home(fixture.path().to_owned());
+        let dir = directory(&home);
+        config::private_dir(&dir).unwrap();
+        for slot in 0..8 {
+            fs::write(dir.join(format!("{slot:04}.json")), b"occupied").unwrap();
+        }
+        let event: TraceEvent = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": uuid::Uuid::from_u128(17_u128 << 64),
+            "tool": "codex",
+            "frontend": {"id": "codex-cli", "label": "Codex CLI"},
+            "kind": "tool.started",
+            "native_event": "PreToolUse",
+            "source": "codex-hook",
+            "observed_at_ms": 1,
+            "session_id": "fixture",
+        }))
+        .unwrap();
+
+        assert!(publish(&home, &event, true, None).unwrap());
+        assert!(dir.join("0017.json").is_file());
+        for slot in 0..8 {
+            assert_eq!(
+                fs::read(dir.join(format!("{slot:04}.json"))).unwrap(),
+                b"occupied"
+            );
+        }
+    }
 
     #[test]
     fn drain_skips_live_slots_and_reclaims_incomplete_records() {
