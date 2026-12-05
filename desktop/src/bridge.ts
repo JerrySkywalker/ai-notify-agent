@@ -49,6 +49,8 @@ export type TraceEvent = {
   status: string | null
   started_at: number | null
   confirmation_sources: string[]
+  execution_client_bindings?: string[]
+  codex_exec_trigger?: boolean
   supports_local_details?: boolean
   model_metric?: ModelMetric
 }

@@ -279,6 +279,10 @@ pub struct Entry {
     event: TraceEvent,
     started_at: Option<i64>,
     confirmation_sources: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    execution_client_bindings: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    codex_exec_trigger: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     supports_local_details: bool,
 }
@@ -392,10 +396,11 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
         },
     )?;
     let mut rows = Vec::new();
-    let mut sources = db.prepare(
-        "SELECT source FROM codex_terminal_sources WHERE event_id = ?1
-         UNION ALL SELECT source FROM opencode_terminal_sources WHERE event_id = ?1
-         ORDER BY source",
+    let mut evidence = db.prepare(
+        "SELECT 'source' AS kind, source AS value FROM codex_terminal_sources WHERE event_id = ?1
+         UNION ALL SELECT 'source', source FROM opencode_terminal_sources WHERE event_id = ?1
+         UNION ALL SELECT kind, value FROM codex_execution_evidence WHERE event_id = ?1
+         ORDER BY kind, value",
     )?;
     let mut older = None;
     let mut has_older = false;
@@ -405,20 +410,37 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
             has_older = true;
             break;
         }
-        let event: TraceEvent = serde_json::from_str(&value)?;
-        let confirmation_sources = if matches!(
+        let mut event: TraceEvent = serde_json::from_str(&value)?;
+        let mut confirmation_sources = Vec::new();
+        let mut execution_client_bindings = Vec::new();
+        let mut codex_exec_trigger = false;
+        if matches!(
             event.kind.as_str(),
             "turn.completed" | "turn.failed" | "turn.cancelled"
-        ) {
-            let rows = sources.query_map([event.id.to_string()], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        ) || (event.tool == "codex" && event.kind == "turn.started")
+        {
+            let records = evidence.query_map([event.id.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for record in records {
+                let (kind, value) = record?;
+                match kind.as_str() {
+                    "source" => confirmation_sources.push(value),
+                    "bound_client" => execution_client_bindings.push(value),
+                    "turn_trigger" if value == "exec" => codex_exec_trigger = true,
+                    _ => {}
+                }
+            }
+        }
         let client = event
             .frontend
             .as_ref()
             .map_or(event.tool.as_str(), crate::hooks::Frontend::id);
+        if event.frontend_basis.is_none() {
+            event.frontend_basis =
+                trace::codex_frontend_basis(event.source.as_deref().unwrap_or_default(), client)
+                    .map(str::to_owned);
+        }
         let supports_local_details = crate::capture_catalog::event_details_available(
             client,
             event.source.as_deref().unwrap_or_default(),
@@ -428,6 +450,8 @@ pub fn window(home: &Home, query: &WindowRequest) -> Result<Window> {
             event,
             started_at: None,
             confirmation_sources,
+            execution_client_bindings,
+            codex_exec_trigger,
             supports_local_details,
         });
         older = Some(cursor);
@@ -577,6 +601,86 @@ mod tests {
             params![id, session, payload.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_late_bound_codex_client_enriches_the_original_terminal() {
+        use crate::{
+            capture_policy::Policy, codex_lifecycle::CodexFrontend, trace::TerminalSource,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_owned());
+        trace::prepare(&home).unwrap();
+        let db = trace::writable(&home).unwrap();
+        let at = crate::queue::now();
+        trace::store_terminal(
+            &db,
+            &Policy::load(&home).unwrap(),
+            trace::TerminalObservation {
+                frontend: CodexFrontend::Cli.identity().unwrap(),
+                session: "resumed-session",
+                turn_id: "resumed-turn",
+                status: "completed",
+                source: TerminalSource::Rollout,
+                native: "task_complete",
+                source_at_ms: Some(at),
+            },
+        )
+        .unwrap();
+        let mut request = WindowRequest {
+            scope: Scope {
+                client_id: "codex-cli".into(),
+                session_id: "resumed-session".into(),
+            },
+            minutes: 15,
+            end: None,
+            group: None,
+            older: None,
+            known_revision: None,
+        };
+        let before = window(&home, &request).unwrap();
+        let original = &before.rows[0];
+        assert_eq!(
+            original.event.frontend_basis.as_deref(),
+            Some("session_origin")
+        );
+        assert!(original.execution_client_bindings.is_empty());
+        request.known_revision = Some(before.revision);
+        let payload = br#"{"method":"turn/completed","params":{"threadId":"resumed-session","turn":{"id":"resumed-turn","status":"completed"}}}"#;
+        let ingest = |client: CodexFrontend| {
+            trace::record_codex_terminal(&home, client.identity().unwrap(), &payload[..]).unwrap()
+        };
+        ingest(CodexFrontend::Desktop);
+        let after = window(&home, &request).unwrap();
+        assert_eq!(after.rows.len(), 1);
+        assert_eq!(after.rows[0].event.id, original.event.id);
+        assert_eq!(
+            after.rows[0].event.frontend_basis,
+            original.event.frontend_basis
+        );
+        assert_eq!(after.rows[0].execution_client_bindings, ["codex-desktop"]);
+        assert_eq!(
+            after.rows[0].confirmation_sources,
+            ["codex-app-server", "codex-rollout"]
+        );
+        request.known_revision = Some(after.revision);
+        ingest(CodexFrontend::Desktop);
+        assert!(window(&home, &request).unwrap().unchanged);
+        ingest(CodexFrontend::Cli);
+        let conflict = window(&home, &request).unwrap();
+        assert_eq!(
+            conflict.rows[0].execution_client_bindings,
+            ["codex-cli", "codex-desktop"]
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM confirmed_turn_outbox", [], |row| row
+                .get::<_, u32>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

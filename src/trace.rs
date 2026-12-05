@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS confirmed_turn_outbox (
     event_id TEXT PRIMARY KEY REFERENCES events(id)
 );";
 
-pub(crate) const SCHEMA_VERSION: u32 = 8;
+pub(crate) const SCHEMA_VERSION: u32 = 9;
 
 pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -164,6 +164,25 @@ pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
     }
     if version < 8 {
         crate::trace_retention::prepare(&transaction)?;
+    }
+    if version < 9 {
+        transaction.execute_batch(
+            "CREATE TABLE codex_execution_evidence (
+                event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (event_id, kind, value)
+            ) WITHOUT ROWID;
+            INSERT INTO codex_execution_evidence
+                SELECT id, 'bound_client', client_id FROM events
+                WHERE json_extract(payload, '$.source') = 'codex-app-server'
+                  AND kind IN ('turn.completed', 'turn.failed', 'turn.cancelled')
+                  AND client_id IN ('codex-cli', 'codex-desktop');
+            CREATE TRIGGER trace_codex_execution_insert AFTER INSERT ON codex_execution_evidence BEGIN
+                UPDATE trace_sessions SET revision = revision + 1 WHERE (client_id, session_id) =
+                    (SELECT client_id, session_id FROM events WHERE id = new.event_id);
+            END;",
+        )?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction.commit()?;
@@ -372,6 +391,30 @@ pub(crate) fn insert(db: &Connection, event: &TraceEvent) -> Result<bool> {
     .map_err(Into::into)
 }
 
+pub(crate) fn codex_frontend_basis(source: &str, client: &str) -> Option<&'static str> {
+    match (source, client) {
+        ("codex-rollout" | "codex-app-server", "codex") => Some("shared_unresolved"),
+        ("codex-rollout", "codex-cli" | "codex-desktop") => Some("session_origin"),
+        ("codex-app-server", "codex-cli" | "codex-desktop") => Some("explicit_binding"),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_codex_execution(
+    db: &Connection,
+    event_id: &str,
+    kind: &str,
+    value: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO codex_execution_evidence (event_id, kind, value)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM events WHERE id = ?1)
+         ON CONFLICT(event_id, kind, value) DO NOTHING",
+        params![event_id, kind, value],
+    )?;
+    Ok(())
+}
+
 pub fn record_codex_terminal(home: &Home, frontend: Frontend, input: impl Read) -> Result<()> {
     let notification: CodexNotification =
         queue::read_hook_input(input).context("invalid Codex app-server notification")?;
@@ -451,6 +494,8 @@ pub(crate) fn store_terminal(
     if !decision.capture {
         return Ok(());
     }
+    let basis = codex_frontend_basis(source, frontend.id());
+    let bound_client = (basis == Some("explicit_binding")).then(|| frontend.id().to_owned());
     let key = serde_json::to_vec(&("ainotify:codex-terminal", session, turn_id))?;
     let event = TraceEvent {
         schema_version: 1,
@@ -460,7 +505,7 @@ pub(crate) fn store_terminal(
         kind: kind.to_owned(),
         native_event: native.to_owned(),
         source: Some(source.to_owned()),
-        frontend_basis: None,
+        frontend_basis: basis.map(str::to_owned),
         observed_at_ms: source_at_ms.unwrap_or_else(queue::now),
         collected_at_ms: source_at_ms.map(|_| queue::now()),
         session_id: session.to_owned(),
@@ -481,6 +526,9 @@ pub(crate) fn store_terminal(
          ON CONFLICT(event_id, source) DO NOTHING",
         params![id, source],
     )? == 1;
+    if let Some(client) = bound_client {
+        record_codex_execution(db, &id, "bound_client", &client)?;
+    }
     if new_source && let Some(delivery) = delivery {
         enqueue_terminal(db, &id, delivery)?;
     }

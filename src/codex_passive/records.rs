@@ -101,6 +101,8 @@ struct Payload<'a> {
     duration_ms: Option<u64>,
     time_to_first_token_ms: Option<u64>,
     #[serde(borrow)]
+    turn_attribution: Option<&'a RawValue>,
+    #[serde(borrow)]
     message: Option<&'a RawValue>,
     #[serde(borrow)]
     arguments: Option<&'a RawValue>,
@@ -335,6 +337,16 @@ fn observe(
     let Some(id) = store(context, at, marker_key, marker)? else {
         return Ok(None);
     };
+    if kind == "turn.started"
+        && let Some(attribution) = payload
+            .turn_attribution
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        && attribution["turn_id"].as_str() == event_turn.as_deref()
+        && attribution["turn_trigger"] == "exec"
+    {
+        // The caller supplies this trigger. Keep it as native evidence rather than a client binding.
+        trace::record_codex_execution(context.db, &id.to_string(), "turn_trigger", "exec")?;
+    }
     if !decision.details {
         return Ok(None);
     }

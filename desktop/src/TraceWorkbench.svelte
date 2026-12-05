@@ -67,6 +67,7 @@
     'subagent.completed': ['子代理结束', 'Subagent ended']
   }
   const eventLabel = (event: TraceEvent) => labels[event.kind]?.[chinese ? 0 : 1] ?? event.kind
+  const executionClientName = (id: string) => id === 'codex-desktop' ? 'Codex Desktop' : id === 'codex-cli' ? 'Codex CLI' : id
   const number = (value: number) => value.toLocaleString(chinese ? 'zh-CN' : 'en-GB')
   const formatMs = (ms: number) => ms < 1000 ? `${number(ms)} ms` : `${(ms / 1000).toFixed(2)} s`
   const metricScope = (metric: ModelMetric) => {
@@ -385,6 +386,19 @@
             <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '会话创建端（本机会话元数据）' : 'Session creator (local session metadata)'}</dd>
           {:else if inspected.frontend_basis === 'shared_unresolved'}
             <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '客户端入口未确认' : 'Client undetermined'}</dd>
+          {:else if inspected.frontend_basis === 'explicit_binding'}
+            <dt>{chinese ? '归属依据' : 'Attribution'}</dt><dd>{chinese ? '显式绑定的采集入口' : 'Explicit capture binding'}</dd>
+          {/if}
+          {#if inspected.execution_client_bindings?.length}
+            <dt>{inspected.execution_client_bindings.length === 1
+              ? (chinese ? '绑定的轮次执行入口' : 'Bound execution client')
+              : (chinese ? '轮次执行入口证据冲突' : 'Conflicting execution bindings')}</dt>
+            <dd>{inspected.execution_client_bindings.map(executionClientName).join(' · ')}</dd>
+          {:else if inspected.source === 'codex-rollout' && ['turn.completed', 'turn.failed', 'turn.cancelled'].includes(inspected.kind)}
+            <dt>{chinese ? '轮次执行入口' : 'Execution client'}</dt><dd>{chinese ? '本机会话记录未确认' : 'Unconfirmed by local session records'}</dd>
+          {/if}
+          {#if inspected.codex_exec_trigger}
+            <dt>{chinese ? '原生轮次触发方式' : 'Native turn trigger'}</dt><dd><code>exec</code></dd>
           {/if}
           {#if inspected.confirmation_sources?.length > 1}<dt>{chinese ? '终态确认来源' : 'Terminal confirmation sources'}</dt><dd>{inspected.confirmation_sources.join(' · ')}</dd>{/if}
           <dt>{chinese ? '原生事件' : 'Native event'}</dt><dd><code>{inspected.native_event}</code></dd>
