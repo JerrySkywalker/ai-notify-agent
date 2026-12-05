@@ -1,9 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import type { Snippet } from 'svelte'
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import type { Text } from './i18n'
 
-  let { t, active }: { t: Text; active: boolean } = $props()
+  let { t, active, sidebarToggle }: {
+    t: Text
+    active: boolean
+    sidebarToggle?: Snippet
+  } = $props()
   let maximized = $state(false)
   let snapHovered = $state(false)
   let failure = $state('')
@@ -30,8 +35,14 @@
 </script>
 
 <header class="titlebar">
-  <div class="titlebar-brand" data-tauri-drag-region>
-    <span class="brand-icon" aria-hidden="true"></span><strong>AINotify</strong>
+  <div class="titlebar-rail" class:has-sidebar={sidebarToggle !== undefined} data-tauri-drag-region>
+    {#if sidebarToggle}
+      {@render sidebarToggle()}
+    {:else}
+      <div class="titlebar-brand">
+        <span class="brand-icon" aria-hidden="true"></span><strong>AINotify</strong>
+      </div>
+    {/if}
   </div>
   <div class="titlebar-drag" data-tauri-drag-region>
     {#if failure}<span role="alert" title={failure}>{t.windowError}</span>{/if}

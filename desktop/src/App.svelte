@@ -294,6 +294,15 @@
 
 <svelte:window onkeydown={(event) => { if (tray && event.key === 'Escape') void bridge.closeTray() }} />
 
+{#snippet sidebarToggle()}
+  <button type="button" class="subtle sidebar-toggle" aria-expanded={!sidebarCollapsed} aria-controls="main-navigation"
+    aria-label={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+    title={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+    onclick={() => sidebarCollapsed = !sidebarCollapsed}>
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 4 6 8l4 4" /></svg>
+  </button>
+{/snippet}
+
 {#if tray}
   <div class="tray-panel">
     <div class="tray-brand"><span class="brand-icon"></span><div><strong>AINotify</strong><small>{data?.connection?.device_name ?? t.localDevice}</small></div></div>
@@ -321,25 +330,23 @@
   </div>
 {:else}
   <div class="layout" class:sidebar-collapsed={sidebarCollapsed}>
-    {#if windowsChrome || !native}<TitleBar t={t} active={windowsChrome} />{/if}
+    {#if windowsChrome || !native}<TitleBar t={t} active={windowsChrome} {sidebarToggle} />{/if}
     <aside class="sidebar" id="main-sidebar">
-      {#if native && !windowsChrome}<div class="sidebar-brand">AINotify</div>{/if}
-      <button type="button" class="subtle sidebar-toggle" aria-expanded={!sidebarCollapsed} aria-controls="main-navigation"
-        aria-label={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
-        title={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
-        onclick={() => sidebarCollapsed = !sidebarCollapsed}>
-        <span aria-hidden="true">{sidebarCollapsed ? '›' : '‹'}</span>
-      </button>
+      {#if native && !windowsChrome}{@render sidebarToggle()}{/if}
       <nav id="main-navigation" aria-label={t.settings}>
         {#each pages as item}
-          <button aria-current={page === item.name ? 'page' : undefined} aria-label={t[item.name]} title={sidebarCollapsed ? t[item.name] : undefined} onclick={() => go(item.name)}>
-            <span aria-hidden="true" class="nav-icon {item.icon}"></span><span class="nav-label">{t[item.name]}</span>
+          <button aria-current={page === item.name ? 'page' : undefined} aria-label={t[item.name]} title={t[item.name]} onclick={() => go(item.name)}>
+            <span class="nav-icon-slot" aria-hidden="true"><span class="nav-icon {item.icon}"></span></span>
+            <span class="nav-label" aria-hidden="true">{t[item.name]}</span>
           </button>
         {/each}
       </nav>
       <div class="sidebar-footer">
         <span class="dot" class:warn={!ready || Boolean(data?.status.last_error)}></span>
-        <div><strong>{data?.connection?.device_name ?? t.localDevice}</strong><small>{verified ? t.connectionVerified : ready ? t.configured : t.unconfigured}</small></div>
+        <div class="sidebar-footer-text">
+          <strong>{data?.connection?.device_name ?? t.localDevice}</strong>
+          <small>{verified ? t.connectionVerified : ready ? t.configured : t.unconfigured}</small>
+        </div>
       </div>
     </aside>
 
