@@ -50,6 +50,8 @@ pub struct Config {
     pub device_name: String,
     pub relay: String,
     pub include_message: bool,
+    #[serde(default)]
+    pub summary_only: bool,
     token: Vec<u8>,
 }
 
@@ -68,6 +70,7 @@ impl Config {
             device_name: name.into(),
             relay,
             include_message,
+            summary_only: false,
             token: protect(token.as_bytes())?,
         })
     }
@@ -109,6 +112,13 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
     }
 }
 
+pub fn read_desktop_appearance<T: serde::de::DeserializeOwned>(home: &Home) -> Result<Option<T>> {
+    read_json(&home.0.join("appearance.json"))
+}
+
+pub fn write_desktop_appearance<T: Serialize>(home: &Home, value: &T) -> Result<()> {
+    write_json(&home.0.join("appearance.json"), value)
+}
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
         Ok(bytes) => {
@@ -128,10 +138,20 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("file has no parent directory")?;
     private_dir(dir)?;
+    // tempfile persists through Win32 directly, which needs extended-length paths.
+    #[cfg(windows)]
+    let full_dir = fs::canonicalize(dir)?;
+    #[cfg(windows)]
+    let (dir, target) = (
+        full_dir.as_path(),
+        full_dir.join(path.file_name().context("file has no name")?),
+    );
+    #[cfg(not(windows))]
+    let target = path;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
+    file.persist(target)?;
     Ok(())
 }
 
