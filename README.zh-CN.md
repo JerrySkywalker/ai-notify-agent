@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-wordmark.svg" width="460" alt="AI Notify" />
 </p>
 
-<p align="center"><strong>AI Notify 的后台采集器与 Windows 工作台。</strong></p>
+<p align="center"><strong>AI Notify 的跨平台后台采集器与桌面工作台。</strong></p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 <p align="center">
@@ -12,19 +12,19 @@
 </p>
 <p align="center"><a href="#安装与下载">安装</a> · <a href="#从采集到投递">架构</a> · <a href="#产品家族">组件</a> · <a href="#文档">文档</a> · <a href="#参与贡献">参与贡献</a> · <a href="#隐私与权限">安全</a></p>
 
-![采集器与 Windows 工作台 · HTTPS Relay · Android 收件箱 · Wear OS 客户端](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.zh-CN.svg)
+![采集器与桌面工作台 · HTTPS Relay · Android 收件箱 · Wear OS 客户端](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.zh-CN.svg)
 
 > 会话轨迹留在工作站，手机和手表可以接收通知。
 
 ## 为什么需要 AI Notify？
 
-通过原生 Hook 或显式配置的无侵入来源追踪活动。Windows 工作台可查看会话轨迹、采集规则和投递回执。
+通过原生 Hook 或显式配置的无侵入来源追踪活动。桌面工作台可查看会话轨迹、采集规则和投递回执。
 
 ## 从采集到投递
 
 ```mermaid
 flowchart LR
-  A["Agent 运行时"] --> B["采集器与 Windows 工作台"]
+  A["Agent 运行时"] --> B["采集器与桌面工作台"]
   B --> C["HTTPS Relay"]
   C --> D["Android 收件箱"]
   C -.-> E["Wear OS 客户端"]
@@ -36,7 +36,7 @@ flowchart LR
 | 仓库 | 职责 |
 | --- | --- |
 | [AINotify](https://github.com/JerrySkywalker/AINotify) | 集成文档与发行入口 |
-| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | 采集器与 Windows 工作台 |
+| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | 跨平台采集器与桌面工作台 |
 | [ai-notify-android](https://github.com/JerrySkywalker/ai-notify-android) | Android 收件箱与 Wear OS 客户端 |
 | [ai-notify-relay](https://github.com/JerrySkywalker/ai-notify-relay) | 自托管 Relay 与事件协议 |
 
@@ -56,13 +56,14 @@ Collector 将生命周期事件归一化并写入本机轨迹。Relay 投递已�
 
 ## 平台覆盖
 
-- Windows 提供桌面工作台。Windows 和 Linux 都可运行无界面 Collector。
+- Tauri 桌面工作台面向 Windows、macOS 和 Linux。
+- v0.4.1 已验收 Windows 工作台，以及 Windows 和 Linux x86-64 的无界面 Collector。macOS 和 Linux 工作台仍待原生验收。
 - Relay 使用 SQLite 保存事件。
 - Android 项目分别生成手机应用和 Wear OS 应用。
 
 ## 安装与下载
 
-安装 Windows NSIS 包，或运行 Linux 无界面 Collector。配置 Relay 和写入令牌，再在工作台按客户端选择采集来源。
+已验证的安装方式包括 Windows NSIS 安装包和 Linux 无界面 Collector。可参照桌面端文档从源码构建工作台。配置 Relay 和写入令牌后，按客户端选择采集来源。
 
 v0.4.1 源码已在 `main` 提供，正式签名下载仍在准备。发布页目前提供早期预览版。
 

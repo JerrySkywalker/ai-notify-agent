@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-wordmark.svg" width="460" alt="AI Notify" />
 </p>
 
-<p align="center"><strong>The background collector and Windows workbench for AI Notify.</strong></p>
+<p align="center"><strong>The cross-platform background Collector and desktop workbench for AI Notify.</strong></p>
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center">
@@ -12,19 +12,19 @@
 </p>
 <p align="center"><a href="#installation-and-downloads">Installation</a> · <a href="#from-capture-to-delivery">Architecture</a> · <a href="#product-family">Components</a> · <a href="#documentation">Documentation</a> · <a href="#contributing">Contributing</a> · <a href="#privacy-and-permissions">Security</a></p>
 
-![Collector and Windows workbench · HTTPS Relay · Android inbox · Wear OS client](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.svg)
+![Collector and desktop workbench · HTTPS Relay · Android inbox · Wear OS client](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.svg)
 
 > The workstation keeps the trace. Your phone and watch can receive the notification.
 
 ## Why AI Notify?
 
-Use native Hooks or explicitly configured passive sources to follow activity. The Windows workbench shows session traces, capture rules and delivery receipts.
+Use native Hooks or explicitly configured passive sources to follow activity. The desktop workbench shows session traces, capture rules and delivery receipts.
 
 ## From capture to delivery
 
 ```mermaid
 flowchart LR
-  A["Agent runtime"] --> B["Collector and Windows workbench"]
+  A["Agent runtime"] --> B["Collector and desktop workbench"]
   B --> C["HTTPS Relay"]
   C --> D["Android inbox"]
   C -.-> E["Wear OS client"]
@@ -36,7 +36,7 @@ flowchart LR
 | Repository | Responsibility |
 | --- | --- |
 | [AINotify](https://github.com/JerrySkywalker/AINotify) | Integration documentation and releases |
-| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | Collector and Windows workbench |
+| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | Cross-platform Collector and desktop workbench |
 | [ai-notify-android](https://github.com/JerrySkywalker/ai-notify-android) | Android inbox and Wear OS client |
 | [ai-notify-relay](https://github.com/JerrySkywalker/ai-notify-relay) | Self-hosted Relay and event protocol |
 
@@ -56,13 +56,14 @@ Each component has its own source tree and build. The AINotify repository is the
 
 ## Platform coverage
 
-- Windows has a desktop workbench. Windows and Linux can also run the headless Collector.
+- The Tauri desktop workbench targets Windows, macOS and Linux.
+- v0.4.1 acceptance covers the Windows workbench and the headless Collector on Windows and Linux x86-64. Native macOS and Linux workbench acceptance is pending.
 - The Relay stores events in SQLite.
 - The Android project produces separate phone and Wear OS applications.
 
 ## Installation and downloads
 
-Install the Windows NSIS package or use the headless Linux collector. Configure the Relay and writer token. In the Windows workbench, choose the client and sources you want to collect.
+For the verified Windows and Linux installation paths, use the Windows NSIS package or the headless Linux Collector. See the desktop guide to build the workbench from source. Configure the Relay and a writer token, then choose the clients and sources to capture.
 
 The v0.4.1 source is available on `main`. Signed v0.4.1 downloads are pending. The release page currently contains earlier previews.
 
